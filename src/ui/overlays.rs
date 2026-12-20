@@ -41,6 +41,7 @@ enum MenuAction {
     Paste,
     Rename,
     Delete,
+    Properties,
 }
 
 enum MenuItem {
@@ -128,6 +129,8 @@ fn build_menu(app: &ExplorerApp, kind: MenuKind) -> (Vec<MenuItem>, f32) {
                     MenuItem::Separator,
                     action("重命名", Some("F2"), rename_enabled, false, MenuAction::Rename),
                     action("删除", Some("Delete"), item_enabled, false, MenuAction::Delete),
+                    MenuItem::Separator,
+                    action("属性", Some("Alt+Enter"), has_selection, false, MenuAction::Properties),
                 ],
                 248.0,
             )
@@ -285,6 +288,7 @@ fn apply_action(app: &mut ExplorerApp, ctx: &egui::Context, action: MenuAction) 
         MenuAction::Paste => app.paste(),
         MenuAction::Rename => app.start_rename_selected(),
         MenuAction::Delete => app.request_delete_selected(),
+        MenuAction::Properties => app.show_properties_selected(),
     }
 }
 

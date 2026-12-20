@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crate::egui::{self, ColorImage, Pos2, TextureHandle, TextureOptions, ViewportCommand};
+use crate::egui::{self, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, ViewportCommand};
 
 use crate::everything::{EverythingSearch, EverythingStatus, SearchRequest, SearchResponse};
 use crate::icons::IconManager;
@@ -276,6 +276,22 @@ pub struct Toast {
     pub until: Instant,
 }
 
+/// 左键拖动框选状态。
+#[derive(Clone, Debug)]
+pub struct RubberBand {
+    pub origin: Pos2,
+    pub current: Pos2,
+    pub active: bool,
+    /// 框选开始前的选择（按住 Ctrl 时作为叠加基线）。
+    pub base: BTreeSet<PathBuf>,
+}
+
+/// 地址栏编辑状态。
+pub struct AddrEdit {
+    pub text: String,
+    pub focus_requested: bool,
+}
+
 pub struct RenameState {
     pub path: PathBuf,
     pub original: String,
@@ -309,6 +325,14 @@ pub struct ExplorerApp {
     pub dialog: Option<DialogState>,
     pub toast: Option<Toast>,
     pub renaming: Option<RenameState>,
+    /// 左键拖动框选。
+    pub rubber: Option<RubberBand>,
+    /// 本帧是否屏蔽列表点击（框选进行中或刚结束）。
+    pub rubber_suppress: bool,
+    /// 地址栏编辑模式。
+    pub addr_edit: Option<AddrEdit>,
+    /// 搜索框是否处于输入态（原生 EDIT 拥有焦点）。
+    pub search_input_active: bool,
     pub preview: PreviewState,
     preview_tx: Sender<PreviewMsg>,
     preview_rx: Receiver<PreviewMsg>,
@@ -363,6 +387,10 @@ impl ExplorerApp {
             dialog: None,
             toast: None,
             renaming: None,
+            rubber: None,
+            rubber_suppress: false,
+            addr_edit: None,
+            search_input_active: false,
             preview: PreviewState::default(),
             preview_tx,
             preview_rx,
@@ -982,6 +1010,112 @@ impl ExplorerApp {
         tab.selected.extend(paths);
     }
 
+    /// 更新左键拖动框选状态；返回当前框选矩形与叠加基线。
+    pub fn rubber_update(
+        &mut self,
+        area: Rect,
+        pressed: bool,
+        released: bool,
+        down: bool,
+        pos: Option<Pos2>,
+        additive: bool,
+    ) -> Option<(Rect, BTreeSet<PathBuf>)> {
+        if pressed {
+            if let Some(p) = pos {
+                if area.contains(p) && self.renaming.is_none() && self.menu.is_none() {
+                    let base = if additive {
+                        self.tabs[self.active].selected.clone()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    self.rubber = Some(RubberBand { origin: p, current: p, active: false, base });
+                }
+            }
+        }
+        let mut result = None;
+        let mut suppress = false;
+        if let Some(band) = self.rubber.as_mut() {
+            if let Some(p) = pos {
+                band.current = p;
+            }
+            if released || !down {
+                suppress = band.active;
+                self.rubber = None;
+            } else {
+                let dx = (band.current.x - band.origin.x).abs();
+                let dy = (band.current.y - band.origin.y).abs();
+                if !band.active && (dx > 4.0 || dy > 4.0) {
+                    band.active = true;
+                }
+                suppress = band.active;
+                if band.active {
+                    let rect = Rect::from_min_max(
+                        Pos2::new(band.origin.x.min(band.current.x), band.origin.y.min(band.current.y)),
+                        Pos2::new(band.origin.x.max(band.current.x), band.origin.y.max(band.current.y)),
+                    );
+                    result = Some((rect, band.base.clone()));
+                }
+            }
+        }
+        self.rubber_suppress = suppress;
+        result
+    }
+
+    /// 把框选命中的路径写入选择集合（基线 + 命中）。
+    pub fn rubber_apply(&mut self, base: &BTreeSet<PathBuf>, hits: &[PathBuf]) {
+        let idx = self.active;
+        let mut sel = base.clone();
+        sel.extend(hits.iter().cloned());
+        self.tabs[idx].selected = sel;
+    }
+
+    /// 当前地址栏文本。
+    pub fn address_text(&self) -> String {
+        match &self.tabs[self.active].location {
+            Location::Folder(path) => path.to_string_lossy().into_owned(),
+            Location::ThisPC => "此电脑".to_owned(),
+            Location::Network => "网络".to_owned(),
+            Location::Home => self.paths.profile.to_string_lossy().into_owned(),
+            Location::Gallery => self.paths.pictures.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn begin_address_edit(&mut self) {
+        let text = self.address_text();
+        self.addr_edit = Some(AddrEdit { text, focus_requested: false });
+        self.menu = None;
+    }
+
+    pub fn commit_address(&mut self, text: String) {
+        self.addr_edit = None;
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(&trimmed);
+        if path.is_dir() {
+            self.navigate(Location::Folder(path));
+        } else if path.exists() {
+            self.toast_error("这不是文件夹，无法打开".to_owned());
+        } else {
+            self.toast_error(format!("路径不存在：{trimmed}"));
+        }
+    }
+
+    /// 打开系统属性页（取第一个选中项）。
+    pub fn show_properties_selected(&mut self) {
+        self.menu = None;
+        let path = self
+            .active_tab()
+            .selected_entries()
+            .first()
+            .map(|e| e.path.clone());
+        match path {
+            Some(path) => shell::show_properties(&path),
+            None => self.toast("请先选择一个项目".to_owned()),
+        }
+    }
+
     pub fn clear_selection(&mut self) {
         let tab = self.active_tab_mut();
         tab.selected.clear();
@@ -1496,6 +1630,8 @@ impl ExplorerApp {
             self.search_focus_request = true;
         } else if ctrl && pressed(egui::Key::L) {
             self.search_focus_request = true;
+        } else if alt && pressed(egui::Key::Enter) {
+            self.show_properties_selected();
         } else if pressed(egui::Key::F2) {
             self.start_rename_selected();
         } else if pressed(egui::Key::Delete) {
@@ -1684,6 +1820,10 @@ impl ExplorerApp {
         self.ensure_view(self.active);
 
         crate::ui::draw(self, ctx);
+
+        // 没有任何输入框处于编辑态时，隐藏原生 EDIT（点击别处/失焦）。
+        let want_edit = self.renaming.is_some() || self.addr_edit.is_some() || self.search_input_active;
+        if !want_edit { crate::platform::edit_end(); }
 
         self.handle_screenshot(ctx);
 

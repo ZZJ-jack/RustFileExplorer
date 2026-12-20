@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::egui::ColorImage;
@@ -27,10 +27,11 @@ use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, SHFileOperationW, SHGetFileInfoW, SHGetKnownFolderIDList,
+    SHObjectProperties, SHOP_FILEPATH,
     SHGetKnownFolderPath, SHGetStockIconInfo, SHFILEINFOW, SHFILEOPSTRUCTW, SHSTOCKICONINFO,
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHGFI_ICON,
     SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON,
-    SIID_DRIVEFIXED, StrCmpLogicalW,
+    SIID_DRIVEFIXED, SIID_DRIVENET, SIID_DRIVENETDISABLED, StrCmpLogicalW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL,
@@ -224,20 +225,39 @@ unsafe fn hicon_to_image(hicon: *mut c_void) -> Option<ColorImage> {
     result
 }
 
-/// Shell 图标提取全局串行锁：多个工作线程并发调用 SHGetFileInfoW 时，
-/// Shell 图标缓存冷启动偶尔会返回空图标或错乱结果，串行化后稳定得多。
-static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
+/// Shell 图标缓存预热：进程内第一次 `SHGetFileInfoW` 会初始化系统图标缓存，
+/// 多线程冷启动并发调用时偶尔返回空图标。所有工作线程在首次提取前都经过这里，
+/// `OnceLock` 保证只串行化这一次，之后的提取完全并行。
+static ICON_CACHE_WARM: OnceLock<()> = OnceLock::new();
+
+fn warm_icon_cache() {
+    ICON_CACHE_WARM.get_or_init(|| unsafe {
+        // 用不访问磁盘的伪路径预热，避免在网络路径上卡住。
+        let w = wide("folder");
+        let mut sfi: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(
+            w.as_ptr(),
+            FILE_ATTRIBUTE_DIRECTORY,
+            &mut sfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok != 0 && !sfi.hIcon.is_null() {
+            DestroyIcon(sfi.hIcon);
+        }
+    });
+}
 
 /// 加载真实文件系统路径的系统图标（32×32 大图标）。
+///
+/// 不再持有全局锁：提取完全并行，失败时做两次短重试（5ms / 10ms），
+/// 失败路径不再用长睡眠拖慢整条管线。
 pub fn icon_for_path(path: &Path) -> Option<ColorImage> {
+    warm_icon_cache();
     let w = wide(&path.to_string_lossy());
-    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        // Shell 图标缓存冷启动时，并发调用 SHGetFileInfoW 偶尔会返回成功但
-        // hIcon 为空或位图尚未就绪。短暂重试几次，避免侧边栏和文件列表
-        // 永久落到占位图标上。
         let mut sfi: SHFILEINFOW = zeroed();
-        for attempt in 0..6 {
+        for attempt in 0..3 {
             sfi = zeroed();
             let ok = SHGetFileInfoW(
                 w.as_ptr(),
@@ -251,8 +271,8 @@ pub fn icon_for_path(path: &Path) -> Option<ColorImage> {
                     return Some(image);
                 }
             }
-            if attempt < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1) as u64));
             }
         }
         None
@@ -261,7 +281,7 @@ pub fn icon_for_path(path: &Path) -> Option<ColorImage> {
 
 /// 通过 PIDL 加载已知文件夹（如“此电脑”“网络”）的系统图标。
 fn icon_for_known_folder(id: &GUID) -> Option<ColorImage> {
-    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    warm_icon_cache();
     unsafe {
         let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
         let hr = SHGetKnownFolderIDList(id, 0, std::ptr::null_mut(), &mut pidl);
@@ -331,7 +351,7 @@ pub fn icon_for_file_type(ext: &str, is_dir: bool) -> Option<ColorImage> {
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
-    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    warm_icon_cache();
     unsafe {
         let mut sfi: SHFILEINFOW = zeroed();
         let ok = SHGetFileInfoW(
@@ -348,11 +368,11 @@ pub fn icon_for_file_type(ext: &str, is_dir: bool) -> Option<ColorImage> {
     }
 }
 
-fn icon_stock_drive() -> Option<ColorImage> {
+fn icon_stock(siid: i32) -> Option<ColorImage> {
     unsafe {
         let mut info: SHSTOCKICONINFO = zeroed();
         info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-        let hr = SHGetStockIconInfo(SIID_DRIVEFIXED, SHGSI_ICON | SHGSI_LARGEICON, &mut info);
+        let hr = SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut info);
         if hr < 0 || info.hIcon.is_null() {
             return None;
         }
@@ -360,12 +380,96 @@ fn icon_stock_drive() -> Option<ColorImage> {
     }
 }
 
+fn icon_stock_drive() -> Option<ColorImage> {
+    icon_stock(SIID_DRIVEFIXED)
+}
+
+// ---------------------------------------------------------------------------
+// 网络驱动器识别（避免向可能阻塞的网络路径请求图标）
+// ---------------------------------------------------------------------------
+
+/// 已知的映射网络驱动器盘符，由 `list_drives` 填充。
+static NETWORK_DRIVES: Mutex<[bool; 26]> = Mutex::new([false; 26]);
+
+fn set_network_drive(letter: char, is_network: bool) {
+    let idx = (letter as u8).to_ascii_uppercase().wrapping_sub(b'A') as usize;
+    if idx < 26 {
+        NETWORK_DRIVES.lock().unwrap_or_else(|e| e.into_inner())[idx] = is_network;
+    }
+}
+
+fn is_network_letter(letter: char) -> bool {
+    let idx = (letter as u8).to_ascii_uppercase().wrapping_sub(b'A') as usize;
+    idx < 26 && NETWORK_DRIVES.lock().unwrap_or_else(|e| e.into_inner())[idx]
+}
+
+/// 是否为驱动器根目录（`Z://` 或 `Z:`）。
+fn is_drive_root(path: &Path) -> bool {
+    match drive_letter_prefix(path) {
+        Some(_) => {
+            let rest = &path.to_string_lossy()[2..];
+            rest.is_empty() || rest == "\\" || rest == "/"
+        }
+        None => false,
+    }
+}
+
+/// 路径开头的盘符（如 `Z:`），UNC 路径返回 `None`。
+fn drive_letter_prefix(path: &Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    path.to_string_lossy().starts_with("\\\\")
+}
+
+/// 该路径的图标查询是否可能阻塞（UNC 共享或映射网络驱动器）。
+/// 界面线程用它把请求放进“慢队列”，不阻塞本地图标。
+pub fn is_slow_icon_path(path: &Path) -> bool {
+    if is_unc_path(path) {
+        return true;
+    }
+    drive_letter_prefix(path).map(is_network_letter).unwrap_or(false)
+}
+
+/// 路径查询失败时的兜底：目录用通用文件夹图标，文件按扩展名取图标。
+fn icon_fallback_for_path(path: &Path) -> Option<ColorImage> {
+    if path.is_dir() {
+        icon_for_file_type("", true)
+    } else {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        icon_for_file_type(&ext, false)
+    }
+}
+
 /// 将任意 `IconKey` 解析为 32×32 RGBA 图像，在图标工作线程中执行。
 pub fn load_icon(key: &IconKey) -> ColorImage {
     let image = match key {
-        IconKey::Path(path) => icon_for_path(path)
-            .or_else(|| icon_for_known_folder_path(path))
-            .or_else(|| if path.is_dir() { icon_for_file_type("", true) } else { None }),
+        IconKey::Path(path) => {
+            // 映射网络驱动器的根目录：优先取真实系统图标（走慢队列，不会拖住本地图标），
+            // 失败再退回内置网络驱动器图标；绝不再退回“黄色文件夹”。
+            if is_drive_root(path) && drive_letter_prefix(path).map(is_network_letter).unwrap_or(false) {
+                icon_for_path(path)
+                    .or_else(|| icon_stock(SIID_DRIVENET))
+                    .or_else(|| icon_stock(SIID_DRIVENETDISABLED))
+                    .or_else(icon_stock_drive)
+                    .or_else(|| icon_for_file_type("", true))
+            } else {
+                icon_for_path(path)
+                    .or_else(|| icon_for_known_folder_path(path))
+                    .or_else(|| icon_fallback_for_path(path))
+            }
+        }
         IconKey::FileType { ext, is_dir } => icon_for_file_type(ext, *is_dir),
         IconKey::Known(KnownIcon::ThisPc) => {
             icon_for_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ComputerFolder)
@@ -477,9 +581,11 @@ fn drive_entry(letter: char) -> Option<Entry> {
     // 0 = 未知，1 = 无根目录；2..=6 为可用驱动器类型。
     let usable_type = (2..=6).contains(&dtype);
     if !usable_type && !mapped_remote {
+        set_network_drive(letter, false);
         return None;
     }
     let is_network = dtype == DRIVE_REMOTE || (mapped_remote && !usable_type);
+    set_network_drive(letter, is_network);
 
     let mut free_to_caller: u64 = 0;
     let mut total: u64 = 0;
@@ -607,6 +713,19 @@ pub fn open_with_shell(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("无法打开“{}”", path.display()))
+    }
+}
+
+/// 打开系统文件资源管理器的“属性”对话框。
+pub fn show_properties(path: &Path) {
+    let file = wide(&path.to_string_lossy());
+    unsafe {
+        SHObjectProperties(
+            std::ptr::null_mut(),
+            SHOP_FILEPATH as u32,
+            file.as_ptr(),
+            std::ptr::null(),
+        );
     }
 }
 

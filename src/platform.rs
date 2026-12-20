@@ -10,11 +10,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, FillRect, InvalidateRect, ScreenToClient, UpdateWindow,
-    HDC, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, EndPaint, FillRect, InvalidateRect,
+    ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, DEFAULT_QUALITY, HBRUSH, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -25,9 +25,150 @@ use crate::egui::{self, Context, CursorIcon, Key, Pos2, Renderer, ViewportComman
 use crate::theme;
 
 pub const WM_REPAINT: u32 = WM_APP + 1;
+pub const WM_EDIT_DONE: u32 = WM_APP + 2;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditKind { Address, Search, Rename }
+
+struct NativeEdit {
+    hwnd: HWND,
+    orig_proc: isize,
+    brush: HBRUSH,
+    active: EditKind,
+    shown: bool,
+}
 thread_local! {
     static PLATFORM: RefCell<Option<Box<Platform>>> = RefCell::new(None);
+    static EDIT_STATE: RefCell<Option<NativeEdit>> = RefCell::new(None);
+}
+
+pub fn ui_scale() -> f32 { PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0)) }
+
+fn edit_get_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let _ = GetWindowTextW(hwnd, &mut buf);
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(len);
+        String::from_utf16_lossy(&buf[..n])
+    }
+}
+
+fn edit_sync_text() {
+    let Some((kind, text)) = EDIT_STATE.with(|e| {
+        let g = e.borrow();
+        g.as_ref().filter(|s| s.shown).map(|s| (s.active, edit_get_text(s.hwnd)))
+    }) else { return };
+    PLATFORM.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(p) = g.as_mut() else { return };
+        match kind {
+            EditKind::Address => { if let Some(a) = p.app.addr_edit.as_mut() { a.text = text; } }
+            EditKind::Search => {
+                let i = p.app.active;
+                p.app.tabs[i].search = text;
+                p.app.on_search_changed();
+            }
+            EditKind::Rename => { if let Some(r) = p.app.renaming.as_mut() { r.text = text; } }
+        }
+    });
+}
+
+fn edit_finish(commit: bool) {
+    let Some((kind, text)) = EDIT_STATE.with(|e| {
+        let g = e.borrow();
+        g.as_ref().filter(|s| s.shown).map(|s| (s.active, edit_get_text(s.hwnd)))
+    }) else { return };
+    PLATFORM.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(p) = g.as_mut() else { return };
+        match kind {
+            EditKind::Address => {
+                if commit { p.app.commit_address(text); } else { p.app.addr_edit = None; }
+            }
+            EditKind::Search => {
+                p.app.search_input_active = false;
+                let i = p.app.active;
+                p.app.tabs[i].search = text;
+                if commit { p.app.on_search_changed(); }
+            }
+            EditKind::Rename => {
+                if let Some(r) = p.app.renaming.as_mut() { r.text = text; }
+                if commit { p.app.commit_rename(); } else { p.app.cancel_rename(); }
+            }
+        }
+    });
+    edit_end();
+    unsafe { let hwnd = PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.hwnd).unwrap_or(HWND(std::ptr::null_mut()))); let _ = InvalidateRect(hwnd, None, false); }
+}
+
+pub fn edit_begin(kind: EditKind, rect: egui::Rect, text: &str, scale: f32) {
+    // 关键：不能在持有 EDIT_STATE borrow 时调用 Win32 API ——
+    // SetWindowTextW 会同步发 EN_CHANGE 回 wndproc，那里再 borrow 同一 RefCell 会 panic（release 直接 abort）。
+    let (hwnd, changed) = EDIT_STATE.with(|cell| {
+        let mut g = cell.borrow_mut();
+        let Some(st) = g.as_mut() else { return (None, false) };
+        let changed = !st.shown || st.active != kind;
+        st.active = kind;
+        (Some(st.hwnd), changed)
+    });
+    let Some(hwnd) = hwnd else { return };
+    unsafe {
+        let x = (rect.min.x * scale) as i32;
+        let y = (rect.min.y * scale) as i32;
+        let w = (rect.width() * scale).max(1.0) as i32;
+        let h = (rect.height() * scale).max(1.0) as i32;
+        let _ = MoveWindow(hwnd, x, y, w, h, false);
+        if changed {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = SetWindowTextW(hwnd, windows::core::PCWSTR::from_raw(wide.as_ptr()));
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetFocus(hwnd);
+            EDIT_STATE.with(|c| { if let Some(st) = c.borrow_mut().as_mut() { st.shown = true; } });
+        }
+    }
+}
+
+pub fn edit_end() {
+    let hwnd = EDIT_STATE.with(|cell| {
+        let mut g = cell.borrow_mut();
+        match g.as_mut() {
+            Some(st) if st.shown => { st.shown = false; Some(st.hwnd) }
+            _ => None,
+        }
+    });
+    if let Some(hwnd) = hwnd { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } }
+}
+
+pub fn edit_active() -> Option<EditKind> {
+    EDIT_STATE.with(|e| e.borrow().as_ref().filter(|s| s.shown).map(|s| s.active))
+}
+
+unsafe extern "system" fn edit_subproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE => return LRESULT(DLGC_WANTALLKEYS as isize),
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            if vk == 0x0D || vk == 0x1B || vk == 0x09 {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = PostMessageW(parent, WM_EDIT_DONE, WPARAM(if vk == 0x1B { 0 } else { 1 }), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_KILLFOCUS => {
+            // 点击 EDIT 以外区域时主窗口 SetFocus 夺回焦点，这里提交并隐藏。
+            if let Ok(parent) = GetParent(hwnd) {
+                let _ = PostMessageW(parent, WM_EDIT_DONE, WPARAM(1), LPARAM(0));
+            }
+        }
+        _ => {}
+    }
+    let orig = EDIT_STATE.with(|e| e.borrow().as_ref().map(|s| s.orig_proc).unwrap_or(0));
+    if orig != 0 {
+        let proc: WNDPROC = std::mem::transmute(orig);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 struct Platform {
@@ -99,6 +240,30 @@ pub fn set_clipboard(text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+/// 读取剪贴板中的 Unicode 文本。
+pub fn get_clipboard() -> Option<String> {
+    unsafe {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        const CF_UNICODETEXT: u32 = 13;
+        let hwnd = PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.hwnd.0 as *mut core::ffi::c_void).unwrap_or(std::ptr::null_mut()));
+        if OpenClipboard(hwnd) == 0 { return None; }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut text = None;
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 { len += 1; }
+                text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
+                let _ = GlobalUnlock(handle);
+            }
+        }
+        let _ = CloseClipboard();
+        text
     }
 }
 
@@ -225,6 +390,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return LRESULT(0);
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // 原生 EDIT 拥有焦点时，点击主窗口其它区域（EDIT 区域外）→ 夺回焦点触发提交。
+            if EDIT_STATE.with(|e| e.borrow().as_ref().map(|s| s.shown).unwrap_or(false)) {
+                let _ = SetFocus(hwnd);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             PLATFORM.with(|cell| {
@@ -302,7 +471,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETCURSOR => {
             let icon = egui::cursor_icon();
-            let cur = match icon { CursorIcon::PointingHand => LoadCursorW(None, IDC_HAND), _ => LoadCursorW(None, IDC_ARROW) };
+            let cur = match icon {
+                CursorIcon::PointingHand => LoadCursorW(None, IDC_HAND),
+                CursorIcon::Text => LoadCursorW(None, IDC_IBEAM),
+                _ => LoadCursorW(None, IDC_ARROW),
+            };
             if let Ok(c) = cur { SetCursor(c); return LRESULT(1); }
         }
         WM_DPICHANGED => {
@@ -321,6 +494,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             });
             let _ = InvalidateRect(hwnd, None, false);
             return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if code == EN_CHANGE { edit_sync_text(); }
+            return LRESULT(0);
+        }
+        WM_EDIT_DONE => { edit_finish(wparam.0 != 0); return LRESULT(0); }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let _ = SetTextColor(hdc, COLORREF(0x00F2F2F2));
+            let _ = SetBkColor(hdc, COLORREF(0x002c2c2c));
+            let brush = EDIT_STATE.with(|e| e.borrow().as_ref().map(|s| s.brush).unwrap_or(HBRUSH(std::ptr::null_mut())));
+            return LRESULT(brush.0 as isize);
         }
         WM_CLOSE => { let _ = DestroyWindow(hwnd); return LRESULT(0); }
         WM_DESTROY => { PostQuitMessage(0); return LRESULT(0); }
@@ -342,7 +528,7 @@ impl Platform {
         let wheel = std::mem::take(&mut self.pending_wheel);
         let keys = std::mem::take(&mut self.pending_keys);
         let chars = std::mem::take(&mut self.pending_chars);
-        egui::make_input(self.mouse_pos, left_pressed, left_released, right_pressed, right_released, double_click, wheel, keys, chars, maximized)
+        egui::make_input(self.mouse_pos, left_pressed, left_released, right_pressed, right_released, double_click, wheel, keys, chars, maximized, self.left_down)
     }
 }
 
@@ -359,7 +545,11 @@ fn paint_frame(p: &mut Platform) {
     // 光标
     let icon = egui::cursor_icon();
     unsafe {
-        let cur = match icon { CursorIcon::PointingHand => LoadCursorW(None, IDC_HAND), _ => LoadCursorW(None, IDC_ARROW) };
+        let cur = match icon {
+            CursorIcon::PointingHand => LoadCursorW(None, IDC_HAND),
+            CursorIcon::Text => LoadCursorW(None, IDC_IBEAM),
+            _ => LoadCursorW(None, IDC_ARROW),
+        };
         if let Ok(c) = cur { SetCursor(c); }
     }
     // 延迟重绘计时器
@@ -488,7 +678,18 @@ fn apply_dwm_frame(hwnd: HWND) {
     }
 }
 
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("[RFE PANIC] {info}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("rfe_panic.log") {
+            use std::io::Write;
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
+}
+
 pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
+    install_panic_hook();
     let ctx = Context::new();
     unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -561,6 +762,21 @@ pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
                 pending_keys: Vec::new(), pending_chars: Vec::new(), last_click: None, timer_on: false,
             }));
         });
+        // 原生 EDIT 子窗口：地址栏 / 搜索框 / 重命名共用，原生支持 Ctrl+A/C/X/V、输入法与右键菜单。
+        let edit_hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("Edit"), w!(""),
+            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WINDOW_STYLE(ES_LEFT as u32),
+            0, 0, 10, 10, hwnd, None, hinstance, None,
+        ).map_err(|e| format!("CreateWindowExW(Edit) 失败：{e}"))?;
+        let edit_orig = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subproc as isize);
+        let edit_brush = CreateSolidBrush(COLORREF(0x002c2c2c));
+        let edit_font = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, DEFAULT_QUALITY.0 as u32, 0, w!("Microsoft YaHei UI"));
+        let _ = SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
+        EDIT_STATE.with(|e| *e.borrow_mut() = Some(NativeEdit {
+            hwnd: edit_hwnd, orig_proc: edit_orig, brush: edit_brush,
+            active: EditKind::Address, shown: false,
+        }));
+        let _ = ShowWindow(edit_hwnd, SW_HIDE);
         let _ = ShowWindow(hwnd, SW_SHOW);
         // 首次显示后再次应用，防止 DWM 在首次合成时重置边框属性。
         apply_dwm_frame(hwnd);

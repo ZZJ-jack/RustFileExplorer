@@ -3,11 +3,20 @@
 use std::time::Instant;
 
 use crate::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
 };
 
 use super::{ellipsize, hit, paint_glyph, paint_shell_icon};
+
+fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y
+}
+
+fn paint_rubber_band(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(rect, CornerRadius::same(0), Color32::from_rgba_unmultiplied(0x60, 0xcd, 0xff, 38));
+    painter.rect_stroke(rect, CornerRadius::same(0), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
+}
 use crate::app::{ExplorerApp, MenuKind};
 use crate::model::{format_size, format_time, Entry, Location, SortKey, ViewMode};
 use crate::theme::{self, glyph, DETAIL_ROW_H};
@@ -241,6 +250,30 @@ fn draw_drives(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         return;
     }
 
+    // 左键拖动框选
+    let (pressed, released, down, pointer, additive) = ui.input(|i| {
+        (
+            i.left_pressed,
+            i.left_released,
+            i.pointer.left_down,
+            i.pointer.interact_pos(),
+            i.modifiers.ctrl || i.modifiers.command,
+        )
+    });
+    let band = app.rubber_update(rect, pressed, released, down, pointer, additive);
+    let rubber_suppress = app.rubber_suppress;
+    let mut band_hits: Vec<std::path::PathBuf> = Vec::new();
+
+    // 空白处点击取消选择、右键弹出背景菜单（与详细信息/大图标一致）。
+    let bg_resp = ui.interact(rect, ui.id().with(("drives-bg", idx)), Sense::click());
+    if bg_resp.secondary_clicked() && !rubber_suppress {
+        let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
+        app.clear_selection();
+        app.open_menu(MenuKind::BackgroundContext, pos);
+    } else if bg_resp.clicked() && !rubber_suppress {
+        app.clear_selection();
+    }
+
     let clip = rect;
     ui.allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(clip);
@@ -259,15 +292,19 @@ fn draw_drives(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
 
                 if !network_only && !local.is_empty() {
                     section_header(ui, width, "设备和驱动器");
-                    drive_rows(app, ui, width, &local, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx);
+                    drive_rows(app, ui, width, &local, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx, band.as_ref(), &mut band_hits);
                 }
                 if !network.is_empty() {
                     section_header(ui, width, "网络位置");
-                    drive_rows(app, ui, width, &network, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx);
+                    drive_rows(app, ui, width, &network, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx, band.as_ref(), &mut band_hits);
                 }
                 ui.allocate_space(Vec2::new(width, 6.0));
             });
     });
+    if let Some((band_rect, base)) = &band {
+        app.rubber_apply(base, &band_hits);
+        paint_rubber_band(&ui.painter().clone(), *band_rect);
+    }
 }
 
 fn section_header(ui: &mut Ui, width: f32, label: &str) {
@@ -297,9 +334,12 @@ fn drive_rows(
     gap_y: f32,
     cols: usize,
     ctx: &egui::Context,
+    band: Option<&(Rect, std::collections::BTreeSet<std::path::PathBuf>)>,
+    band_hits: &mut Vec<std::path::PathBuf>,
 ) {
     let idx = app.active;
     let row_h = tile_h + gap_y;
+    let rubber_suppress = app.rubber_suppress;
     for (row_index, chunk) in drives.chunks(cols).enumerate() {
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
         let _ = row_index;
@@ -308,8 +348,19 @@ fn drive_rows(
                 Pos2::new(row_rect.left() + pad_x + col as f32 * (tile_w + gap_x), row_rect.top()),
                 Vec2::new(tile_w, tile_h),
             );
-            let selected = app.tabs[idx].selected.contains(&entry.path);
             let resp = hit(ui, tile_rect, ("drive-tile", entry.path.clone()), Sense::click());
+            // 右键按下立刻选中（不等松开）。
+            let right_press_here = ui.input(|i| {
+                i.right_pressed && i.pointer.interact_pos().map(|p| tile_rect.contains(p)).unwrap_or(false)
+            });
+            if right_press_here && !app.tabs[idx].selected.contains(&entry.path) {
+                app.select_path(&entry.path);
+            }
+            let in_band = band.map(|(r, _)| rects_overlap(r, &tile_rect)).unwrap_or(false);
+            if in_band {
+                band_hits.push(entry.path.clone());
+            }
+            let selected = app.tabs[idx].selected.contains(&entry.path) || in_band;
             let painter = ui.painter().clone();
             if selected {
                 painter.rect_filled(tile_rect, CornerRadius::same(6), theme::SELECTED);
@@ -355,12 +406,12 @@ fn drive_rows(
                 }
             }
 
-            if resp.double_clicked() {
+            if resp.double_clicked() && !rubber_suppress {
                 app.select_path(&entry.path);
                 app.open_entry(entry);
-            } else if resp.clicked() {
+            } else if resp.clicked() && !rubber_suppress {
                 app.select_path(&entry.path);
-            } else if resp.secondary_clicked() {
+            } else if resp.secondary_clicked() && !rubber_suppress {
                 app.select_path(&entry.path);
                 let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(resp.rect.center());
                 app.open_menu(MenuKind::ItemContext, pos);
@@ -385,7 +436,7 @@ fn paint_red_cross(painter: &egui::Painter, center: Pos2) {
 // 详细信息视图（虚拟滚动）
 // ---------------------------------------------------------------------------
 
-fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context, search_mode: bool) {
+fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, _ctx: &egui::Context, search_mode: bool) {
     let idx = app.active;
     app.ensure_view(idx);
     let total_rows = app.tabs[idx].view.len();
@@ -467,13 +518,27 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
 
     let rows_rect = Rect::from_min_max(Pos2::new(rect.left(), header_rect.bottom()), rect.max);
 
+    // 左键拖动框选：按下记起点，移动超过 4px 进入框选，松开结束。
+    let (pressed, released, down, pointer, additive) = ui.input(|i| {
+        (
+            i.left_pressed,
+            i.left_released,
+            i.pointer.left_down,
+            i.pointer.interact_pos(),
+            i.modifiers.ctrl || i.modifiers.command,
+        )
+    });
+    let band = app.rubber_update(rows_rect, pressed, released, down, pointer, additive);
+    let rubber_suppress = app.rubber_suppress;
+    let mut band_hits: Vec<std::path::PathBuf> = Vec::new();
+
     // 空白处点击取消选择、右键弹出背景菜单
     let bg_resp = ui.interact(rows_rect, ui.id().with(("details-bg", idx)), Sense::click());
-    if bg_resp.secondary_clicked() {
+    if bg_resp.secondary_clicked() && !rubber_suppress {
         let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rows_rect.center());
         app.clear_selection();
         app.open_menu(MenuKind::BackgroundContext, pos);
-    } else if bg_resp.clicked() {
+    } else if bg_resp.clicked() && !rubber_suppress {
         app.clear_selection();
     }
 
@@ -498,16 +563,29 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
         ui.set_clip_rect(rows_rect);
         scroll.show_rows(ui, DETAIL_ROW_H, total_rows, |ui, range| {
             let width = ui.available_width();
-            for vi in range {
+            for vi in range.clone() {
                 // 克隆当前可见行的数据，避免与 app 其它字段的可变借用冲突
-                let (entry, selected) = {
+                let entry = {
                     let tab = &app.tabs[idx];
                     let Some(&ei) = tab.view.get(vi) else { continue };
-                    let entry = &tab.entries()[ei];
-                    (entry.clone(), tab.selected.contains(&entry.path))
+                    tab.entries()[ei].clone()
                 };
                 let is_renaming = app.renaming.as_ref().map(|r| r.path == entry.path).unwrap_or(false);
                 let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(width, DETAIL_ROW_H), Sense::click());
+                // 右键按下立刻选中（不等松开），当帧即高亮并触发预览与状态栏。
+                if !is_renaming {
+                    let right_press_here = ui.input(|i| {
+                        i.right_pressed && i.pointer.interact_pos().map(|p| row_rect.contains(p)).unwrap_or(false)
+                    });
+                    if right_press_here && !app.tabs[idx].selected.contains(&entry.path) {
+                        app.select_only(vi);
+                    }
+                }
+                let in_band = band.as_ref().map(|(r, _)| rects_overlap(r, &row_rect)).unwrap_or(false);
+                if in_band {
+                    band_hits.push(entry.path.clone());
+                }
+                let selected = app.tabs[idx].selected.contains(&entry.path) || in_band;
                 let painter = ui.painter().clone();
                 let row_painter = painter.with_clip_rect(Rect::from_min_max(row_rect.min, Pos2::new(rect.right(), row_rect.bottom())));
 
@@ -536,26 +614,13 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
                         Stroke::new(1.0_f32, if has_error { theme::DANGER } else { theme::ACCENT }),
                         StrokeKind::Inside,
                     );
-                    let mut lost_focus = false;
-                    if let Some(state) = app.renaming.as_mut() {
-                        let edit_id = Id::new("rename-input");
-                        if !state.focus_requested {
-                            ctx.memory_mut(|m| m.request_focus(edit_id));
-                            state.focus_requested = true;
-                        }
-                        let widget = TextEdit::singleline(&mut state.text)
-                            .id(edit_id)
-                            .frame(false)
-                            .margin(Margin::symmetric(4, 3))
-                            .font(theme::font(13.0))
-                            .text_color(theme::TEXT)
-                            .desired_width(edit_rect.width() - 8.0);
-                        let edit_resp = ui.put(edit_rect.shrink2(Vec2::new(4.0, 0.0)), widget);
-                        lost_focus = edit_resp.lost_focus();
-                    }
-                    if lost_focus {
-                        app.commit_rename();
-                    }
+                    let text = app.renaming.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+                    crate::platform::edit_begin(
+                        crate::platform::EditKind::Rename,
+                        edit_rect,
+                        &text,
+                        crate::platform::ui_scale(),
+                    );
                 } else {
                     let label = ellipsize(&row_painter, &entry.name, theme::font(13.0), name_w - 36.0);
                     row_painter.text(
@@ -618,7 +683,7 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
                 }
 
                 // 交互
-                if !is_renaming {
+                if !is_renaming && !rubber_suppress {
                     if resp.double_clicked() {
                         app.select_only(vi);
                         app.open_visible(vi);
@@ -640,6 +705,21 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
                     }
                 }
             }
+            if let Some((band_rect, base)) = &band {
+                app.rubber_apply(base, &band_hits);
+                paint_rubber_band(&ui.painter().clone(), *band_rect);
+            }
+            // 预取视口之后的图标，滚动时不出现占位方块。
+            let warm_end = (range.end + 40).min(total_rows);
+            for vi in range.end..warm_end {
+                let key = {
+                    let tab = &app.tabs[idx];
+                    tab.view.get(vi).map(|&ei| tab.entries()[ei].icon_key())
+                };
+                if let Some(key) = key {
+                    app.icons.prefetch(&key);
+                }
+            }
         });
     });
 }
@@ -648,7 +728,7 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
 // 大图标视图（自定义虚拟滚动网格）
 // ---------------------------------------------------------------------------
 
-fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context) {
+fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, _ctx: &egui::Context) {
     let idx = app.active;
     app.ensure_view(idx);
     let total = app.tabs[idx].view.len();
@@ -664,13 +744,27 @@ fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context
     let row_h = tile_h + gap;
     let content_h = pad_y * 2.0 + rows as f32 * row_h;
 
+    // 左键拖动框选
+    let (pressed, released, down, pointer, additive) = ui.input(|i| {
+        (
+            i.left_pressed,
+            i.left_released,
+            i.pointer.left_down,
+            i.pointer.interact_pos(),
+            i.modifiers.ctrl || i.modifiers.command,
+        )
+    });
+    let band = app.rubber_update(rect, pressed, released, down, pointer, additive);
+    let rubber_suppress = app.rubber_suppress;
+    let mut band_hits: Vec<std::path::PathBuf> = Vec::new();
+
     // 空白区域交互
     let bg_resp = ui.interact(rect, ui.id().with(("grid-bg", idx)), Sense::click());
-    if bg_resp.secondary_clicked() {
+    if bg_resp.secondary_clicked() && !rubber_suppress {
         let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
         app.clear_selection();
         app.open_menu(MenuKind::BackgroundContext, pos);
-    } else if bg_resp.clicked() {
+    } else if bg_resp.clicked() && !rubber_suppress {
         app.clear_selection();
     }
 
@@ -714,14 +808,27 @@ fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context
                         Pos2::new(origin.x + pad_x + col as f32 * (tile_w + gap), origin.y + pad_y + row as f32 * row_h),
                         Vec2::new(tile_w, tile_h),
                     );
-                    let (entry, selected) = {
+                    let entry = {
                         let tab = &app.tabs[idx];
                         let Some(&ei) = tab.view.get(vi) else { continue };
-                        let entry = &tab.entries()[ei];
-                        (entry.clone(), tab.selected.contains(&entry.path))
+                        tab.entries()[ei].clone()
                     };
                     let is_renaming = app.renaming.as_ref().map(|r| r.path == entry.path).unwrap_or(false);
                     let resp = hit(ui, tile_rect, ("grid-tile", vi), Sense::click());
+                    // 右键按下立刻选中（不等松开），当帧即高亮并触发预览与状态栏。
+                    if !is_renaming {
+                        let right_press_here = ui.input(|i| {
+                            i.right_pressed && i.pointer.interact_pos().map(|p| tile_rect.contains(p)).unwrap_or(false)
+                        });
+                        if right_press_here && !app.tabs[idx].selected.contains(&entry.path) {
+                            app.select_only(vi);
+                        }
+                    }
+                    let in_band = band.as_ref().map(|(r, _)| rects_overlap(r, &tile_rect)).unwrap_or(false);
+                    if in_band {
+                        band_hits.push(entry.path.clone());
+                    }
+                    let selected = app.tabs[idx].selected.contains(&entry.path) || in_band;
 
                     if selected {
                         painter.rect_filled(tile_rect, CornerRadius::same(6), theme::SELECTED);
@@ -739,26 +846,13 @@ fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context
                         );
                         painter.rect_filled(edit_rect, CornerRadius::same(2), theme::FIELD_BG);
                         painter.rect_stroke(edit_rect, CornerRadius::same(2), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
-                        let mut lost_focus = false;
-                        if let Some(state) = app.renaming.as_mut() {
-                            let edit_id = Id::new("rename-input-grid");
-                            if !state.focus_requested {
-                                ctx.memory_mut(|m| m.request_focus(edit_id));
-                                state.focus_requested = true;
-                            }
-                            let widget = TextEdit::singleline(&mut state.text)
-                                .id(edit_id)
-                                .frame(false)
-                                .margin(Margin::symmetric(4, 3))
-                                .font(theme::font(12.0))
-                                .text_color(theme::TEXT)
-                                .desired_width(edit_rect.width() - 8.0);
-                            let edit_resp = ui.put(edit_rect.shrink2(Vec2::new(3.0, 0.0)), widget);
-                            lost_focus = edit_resp.lost_focus();
-                        }
-                        if lost_focus {
-                            app.commit_rename();
-                        }
+                        let text = app.renaming.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+                        crate::platform::edit_begin(
+                            crate::platform::EditKind::Rename,
+                            edit_rect,
+                            &text,
+                            crate::platform::ui_scale(),
+                        );
                     } else {
                         let label = ellipsize(&painter, &entry.name, theme::font(12.0), tile_w - 12.0);
                         painter.text(
@@ -770,7 +864,7 @@ fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context
                         );
                     }
 
-                    if !is_renaming {
+                    if !is_renaming && !rubber_suppress {
                         if resp.double_clicked() {
                             app.select_only(vi);
                             app.open_visible(vi);
@@ -791,6 +885,22 @@ fn draw_grid(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Context
                             app.open_menu(MenuKind::ItemContext, pos);
                         }
                     }
+                }
+            }
+            if let Some((band_rect, base)) = &band {
+                app.rubber_apply(base, &band_hits);
+                paint_rubber_band(&ui.painter().clone(), *band_rect);
+            }
+            // 预取视口之后几行的图标，滚动时不出现占位方块。
+            let warm_start = (last_row + 1) * cols;
+            let warm_end = ((last_row + 5) * cols).min(total);
+            for vi in warm_start..warm_end {
+                let key = {
+                    let tab = &app.tabs[idx];
+                    tab.view.get(vi).map(|&ei| tab.entries()[ei].icon_key())
+                };
+                if let Some(key) = key {
+                    app.icons.prefetch(&key);
                 }
             }
         });

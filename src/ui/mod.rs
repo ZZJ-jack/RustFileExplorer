@@ -11,8 +11,8 @@ mod sidebar;
 use std::cell::RefCell;
 
 use crate::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureId, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Pos2, Rect, Response,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureId, Ui, Vec2,
 };
 
 use crate::app::{ExplorerApp, MenuKind};
@@ -267,12 +267,12 @@ fn draw_titlebar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
         paint_shell_icon(app, &painter, &icon_key, icon_rect);
         let text_color = if active { theme::TEXT } else { theme::TEXT_SECONDARY };
         let max_text_w = close_rect.left() - (icon_rect.right() + 8.0) - 4.0;
-        let label = ellipsize(&painter, &title, theme::font(13.0), max_text_w);
+        let label = ellipsize(&painter, &title, theme::font(12.0), max_text_w);
         painter.text(
             Pos2::new(icon_rect.right() + 8.0, tab_rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            theme::font(13.0),
+            theme::font(12.0),
             text_color,
         );
 
@@ -283,8 +283,8 @@ fn draw_titlebar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Con
             &painter,
             close_rect.center(),
             glyph::CANCEL,
-            9.0,
-            if close_resp.hovered() { theme::TEXT } else { theme::TEXT_SECONDARY },
+            12.5,
+            Color32::WHITE,
         );
 
         if close_resp.clicked() {
@@ -350,14 +350,14 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         (glyph::REFRESH, "刷新 (F5)", true, 3u8),
     ];
     for (index, (glyph_str, tip, enabled, kind)) in nav_buttons.iter().enumerate() {
-        let center = Pos2::new(rect.left() + 28.0 + index as f32 * 46.0, y);
-        let btn_rect = Rect::from_center_size(center, Vec2::new(32.0, 32.0));
+        let center = Pos2::new(rect.left() + 26.0 + index as f32 * 40.0, y);
+        let btn_rect = Rect::from_center_size(center, Vec2::new(28.0, 28.0));
         let resp = hit(ui, btn_rect, ("nav-btn", *kind), Sense::click()).on_hover_text(*tip);
         if resp.hovered() && *enabled {
             painter.rect_filled(btn_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
         }
         let color = if *enabled { theme::TEXT } else { theme::TEXT_DISABLED };
-        paint_glyph(&painter, center, glyph_str, 17.0, color);
+        paint_glyph(&painter, center, glyph_str, 13.5, color);
         if resp.clicked() && *enabled {
             match kind {
                 0 => app.go_back(),
@@ -374,13 +374,28 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         Pos2::new(rect.right() - search_w - 12.0, y - 16.0),
         Vec2::new(search_w, 32.0),
     );
-    let addr_left = rect.left() + 198.0;
+    let addr_left = rect.left() + 172.0;
     let addr_right = (search_rect.left() - 8.0).max(addr_left + 120.0);
     let addr_rect = Rect::from_min_size(
         Pos2::new(addr_left, y - 16.0),
         Vec2::new(addr_right - addr_left, 32.0),
     );
     painter.rect_filled(addr_rect, CornerRadius::same(4), theme::FIELD_BG);
+
+    // 地址栏编辑模式：点击地址栏空白处进入，可直接输入 / 复制 / 粘贴路径。
+    let editing = app.addr_edit.is_some();
+    if editing {
+        painter.rect_stroke(addr_rect, CornerRadius::same(4), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(addr_rect.left() + 34.0, addr_rect.top() + 1.0),
+            Pos2::new(addr_rect.right() - 6.0, addr_rect.bottom() - 1.0),
+        );
+        let text = app.addr_edit.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        crate::platform::edit_begin(crate::platform::EditKind::Address, edit_rect, &text, crate::platform::ui_scale());
+        // 搜索框仍需绘制
+        draw_search_box(app, ui, rect, ctx, search_rect, y);
+        return;
+    }
 
     // 地址栏：位置图标 + 面包屑
     let addr_clip = painter.with_clip_rect(addr_rect.shrink2(Vec2::new(2.0, 0.0)));
@@ -463,6 +478,21 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             }
         }
     }
+    // 点击地址栏空白区域 → 进入编辑模式（可直接复制 / 粘贴路径）
+    let blank_rect = Rect::from_min_max(
+        Pos2::new(cursor_x.max(addr_rect.left() + 34.0), addr_rect.top()),
+        Pos2::new(addr_rect.right(), addr_rect.bottom()),
+    );
+    if blank_rect.width() > 4.0 {
+        let resp = ui.interact(blank_rect, ui.id().with("addr-blank"), Sense::click());
+        if resp.hovered() {
+            ctx.set_cursor_icon(CursorIcon::Text);
+        }
+        if resp.clicked() && pending_nav.is_none() {
+            app.begin_address_edit();
+        }
+    }
+
     // 末尾箭头（与资源管理器一致）
     if cursor_x + 12.0 < addr_rect.right() {
         paint_glyph(
@@ -477,11 +507,23 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         app.navigate(target);
     }
 
+    draw_search_box(app, ui, rect, ctx, search_rect, y);
+}
+
+fn draw_search_box(
+    app: &mut ExplorerApp,
+    ui: &mut Ui,
+    _rect: Rect,
+    ctx: &egui::Context,
+    search_rect: Rect,
+    y: f32,
+) {
+    let painter = ui.painter().clone();
     // 搜索框
     let ready = app.everything.is_ready();
     let search_resp = ui.interact(search_rect, ui.id().with("search-box"), Sense::click());
     let text_nonempty = !app.tabs[app.active].search.is_empty();
-    let has_focus = ctx.memory(|m| m.has_focus(Id::new("explorer-search-input")));
+    let has_focus = app.search_input_active;
 
     if !ready {
         if search_resp.hovered() {
@@ -530,7 +572,7 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
 
     if app.search_focus_request {
         app.search_focus_request = false;
-        ctx.memory_mut(|m| m.request_focus(Id::new("explorer-search-input")));
+        app.search_input_active = true;
     }
 
     let input_rect = Rect::from_min_max(
@@ -538,22 +580,21 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
         Pos2::new(search_rect.right() - 28.0, search_rect.bottom() - 4.0),
     );
     let hint = app.search_placeholder(app.active_tab());
-    let changed = {
-        let tab = &mut app.tabs[app.active];
-        let widget = TextEdit::singleline(&mut tab.search)
-            .id(Id::new("explorer-search-input"))
-            .frame(false)
-            .margin(egui::Margin::symmetric(0, 4))
-            .font(theme::font(13.0))
-            .text_color(theme::TEXT)
-            .hint_text(RichText::new(hint).color(theme::TEXT_TERTIARY).font(theme::font(13.0)))
-            .desired_width(input_rect.width())
-            .vertical_align(egui::Align::Center);
-        let response = ui.put(input_rect, widget);
-        response.changed()
-    };
-    if changed {
-        app.on_search_changed();
+    // 点击搜索框进入输入态；原生 EDIT 接管键盘，原生支持 Ctrl+A/C/X/V、输入法、右键菜单。
+    if search_resp.clicked() {
+        app.search_input_active = true;
+    }
+    if app.search_input_active {
+        let text = app.tabs[app.active].search.clone();
+        crate::platform::edit_begin(crate::platform::EditKind::Search, input_rect, &text, crate::platform::ui_scale());
+    } else if app.tabs[app.active].search.is_empty() {
+        painter.text(
+            Pos2::new(input_rect.left(), input_rect.center().y),
+            Align2::LEFT_CENTER,
+            hint,
+            theme::font(13.0),
+            theme::TEXT_TERTIARY,
+        );
     }
 
     // 清除按钮
@@ -611,9 +652,14 @@ thread_local! {
 }
 
 fn decode_embedded_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
-    let image = image::load_from_memory(bytes)
-        .unwrap_or_else(|e| panic!("内置图标 {name} 解码失败：{e}"))
-        .to_rgba8();
+    // 资源损坏或缺失时优雅降级为 1x1 透明纹理，绝不让程序崩溃。
+    let image = match image::load_from_memory(bytes) {
+        Ok(decoded) => decoded.to_rgba8(),
+        Err(error) => {
+            eprintln!("内置图标 {name} 解码失败：{error}");
+            image::RgbaImage::new(1, 1)
+        }
+    };
     let (w, h) = image.dimensions();
     let color = crate::egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], image.as_raw());
     ctx.load_texture(format!("cmd-icon-{name}"), color, egui::TextureOptions::LINEAR)
@@ -667,11 +713,12 @@ fn command_icon_size(icon: CmdIcon) -> Vec2 {
     match icon {
         CmdIcon::New => Vec2::new(19.0, 19.0),
         CmdIcon::Cut | CmdIcon::Paste | CmdIcon::Rename | CmdIcon::Share | CmdIcon::Delete => {
-            Vec2::new(22.0, 22.0)
+            Vec2::new(26.0, 26.0)
         }
-        CmdIcon::Copy => Vec2::new(25.0, 25.0),
-        CmdIcon::Sort | CmdIcon::View | CmdIcon::More => Vec2::new(18.0, 18.0),
-        CmdIcon::Preview => Vec2::new(18.3, 16.8),
+        CmdIcon::Copy => Vec2::new(29.0, 29.0),
+        CmdIcon::Sort | CmdIcon::View => Vec2::new(18.0, 18.0),
+        CmdIcon::More => Vec2::new(26.0, 26.0),
+        CmdIcon::Preview => Vec2::new(22.0, 20.2),
         CmdIcon::Chevron => Vec2::new(10.0, 10.0),
     }
 }
@@ -838,7 +885,7 @@ fn draw_commandbar_with_icons(
         (CmdIcon::Delete, item_enabled, "删除 (Delete)", 5),
     ];
     for (icon, enabled, tip, kind) in icon_buttons {
-        let btn_rect = item_rect(x, 37.0);
+        let btn_rect = item_rect(x, 48.0);
         let resp = hit(ui, btn_rect, ("cmd-icon", kind), Sense::click()).on_hover_text(tip);
         if resp.hovered() && enabled {
             painter.rect_filled(btn_rect, CornerRadius::same(5), Color32::from_rgb(0x2b, 0x2b, 0x2b));
@@ -860,7 +907,7 @@ fn draw_commandbar_with_icons(
                 _ => app.request_delete_selected(),
             }
         }
-        x += 37.0;
+        x += 48.0;
     }
     x += 2.0;
     sep(&mut x);
@@ -901,7 +948,7 @@ fn draw_commandbar_with_icons(
     sep(&mut x);
 
     // 更多
-    let more_rect = item_rect(x, 35.0);
+    let more_rect = item_rect(x, 42.0);
     let more_resp = hit(ui, more_rect, ("cmd", "more"), Sense::click()).on_hover_text("查看更多选项");
     let more_active = matches!(&app.menu, Some(m) if m.kind == MenuKind::More);
     if more_active {
@@ -999,10 +1046,11 @@ fn draw_statusbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
         painter.rect_filled(grid_rect, CornerRadius::same(3), Color32::from_rgba_unmultiplied(255, 255, 255, 16));
     }
     let grid_color = if active_mode == ViewMode::LargeIcons { theme::TEXT } else { theme::TEXT_SECONDARY };
-    for (dx, dy) in [(-4.0, -4.0), (2.0, -4.0), (-4.0, 2.0), (2.0, 2.0)] {
+    // 4 个 7x7 方块以按钮中心对称（总跨度 16，半宽 8），整体正好居中。
+    for (dx, dy) in [(-8.0, -8.0), (1.0, -8.0), (-8.0, 1.0), (1.0, 1.0)] {
         let r = Rect::from_min_size(
             Pos2::new(grid_rect.center().x + dx, grid_rect.center().y + dy),
-            Vec2::new(5.0, 5.0),
+            Vec2::new(7.0, 7.0),
         );
         painter.rect_filled(r, CornerRadius::same(1), grid_color);
     }
@@ -1019,15 +1067,15 @@ fn draw_statusbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
     }
     let detail_color = if active_mode == ViewMode::Details { theme::TEXT } else { theme::TEXT_SECONDARY };
     for row in 0..3 {
-        let ry = detail_rect.center().y - 5.0 + row as f32 * 5.0;
-        let dot = Rect::from_min_size(Pos2::new(detail_rect.center().x - 8.0, ry - 1.5), Vec2::new(3.0, 3.0));
+        let ry = detail_rect.center().y - 6.0 + row as f32 * 6.0;
+        let dot = Rect::from_min_size(Pos2::new(detail_rect.center().x - 9.0, ry - 2.0), Vec2::new(4.0, 4.0));
         painter.rect_filled(dot, CornerRadius::same(1), detail_color);
         painter.line_segment(
             [
                 Pos2::new(detail_rect.center().x - 3.0, ry),
-                Pos2::new(detail_rect.center().x + 8.0, ry),
+                Pos2::new(detail_rect.center().x + 9.0, ry),
             ],
-            Stroke::new(1.4_f32, detail_color),
+            Stroke::new(1.8_f32, detail_color),
         );
     }
     if resp_detail.clicked() {

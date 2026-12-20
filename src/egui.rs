@@ -162,7 +162,7 @@ impl Id {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CursorIcon { Default, PointingHand }
+pub enum CursorIcon { Default, PointingHand, Text }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order { Background, Middle, Foreground }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1157,7 +1157,7 @@ pub fn end_render(renderer: &mut Renderer, ctx: &Context) -> bool {
 }
 
 /// 由平台层在每帧开始前收集事件。
-pub fn make_input(pos: Option<Pos2>, left_pressed: bool, left_released: bool, right_pressed: bool, right_released: bool, double_click: bool, wheel: f32, keys: Vec<Key>, chars: Vec<char>, maximized: bool) -> InputState {
+pub fn make_input(pos: Option<Pos2>, left_pressed: bool, left_released: bool, right_pressed: bool, right_released: bool, double_click: bool, wheel: f32, keys: Vec<Key>, chars: Vec<char>, maximized: bool, left_down: bool) -> InputState {
     let mut modifiers = Modifiers::default();
     unsafe {
         let down = |vk: i32| -> bool { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(vk) < 0 };
@@ -1167,7 +1167,7 @@ pub fn make_input(pos: Option<Pos2>, left_pressed: bool, left_released: bool, ri
         modifiers.alt = down(0x12);
     }
     InputState {
-        pointer: PointerState { pos, any_click_flag: left_released || right_released, left_down: false },
+        pointer: PointerState { pos, any_click_flag: left_released || right_released, left_down },
         modifiers, keys, chars, wheel,
         left_pressed, left_released, right_pressed, right_released, double_click,
         context_menu_key: false,

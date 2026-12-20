@@ -1,7 +1,12 @@
 //! 异步系统图标缓存。
 //!
 //! 提取系统图标在慢速或网络路径上可能阻塞，因此绝不在界面线程执行。
-//! 由一个小型工作线程池解析 `IconKey` 并上传纹理，
+//! 由两条工作线程池解析 `IconKey` 并上传纹理：
+//!
+//! * **快队列**（多数线程）：本地图标、按扩展名的图标、已知文件夹图标。
+//! * **慢队列**（少量线程）：UNC 共享与映射网络驱动器上的路径。
+//!   这些查询可能阻塞数秒，放进独立队列后不会拖住本地图标。
+//!
 //! 之后每帧只需查询缓存的 `TextureId`。
 
 use std::collections::{HashMap, HashSet};
@@ -15,7 +20,10 @@ use crate::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use crate::model::IconKey;
 use crate::shell;
 
-const ICON_WORKERS: usize = 4;
+/// 快队列工作线程数（本地图标提取完全并行）。
+const ICON_WORKERS: usize = 6;
+/// 慢队列工作线程数（网络路径可能阻塞，线程数刻意少）。
+const ICON_SLOW_WORKERS: usize = 2;
 
 /// 图标缓存字节上限（8 MiB）。普通文件/文件夹按扩展名共享少量纹理，但
 /// exe/lnk/ico 等使用内嵌图标的文件每个都对应独立纹理；缓存按原始 RGBA
@@ -33,45 +41,59 @@ pub struct IconManager {
     cache_bytes: usize,
     pending: HashSet<IconKey>,
     tick: u64,
-    tx: Sender<IconKey>,
+    tx_fast: Sender<IconKey>,
+    tx_slow: Sender<IconKey>,
     rx: Receiver<(IconKey, ColorImage)>,
+}
+
+fn spawn_workers(
+    count: usize,
+    prefix: &str,
+    job_rx: Receiver<IconKey>,
+    done_tx: Sender<(IconKey, ColorImage)>,
+    ctx: &egui::Context,
+) {
+    let shared_rx = Arc::new(Mutex::new(job_rx));
+    for index in 0..count {
+        let rx = Arc::clone(&shared_rx);
+        let tx = done_tx.clone();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("{prefix}-{index}"))
+            .spawn(move || {
+                shell::init_worker_com();
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(key) = job else { break };
+                    let image = shell::load_icon(&key);
+                    if tx.send((key, image)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+    }
 }
 
 impl IconManager {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<IconKey>();
+        let (fast_tx, fast_rx) = mpsc::channel::<IconKey>();
+        let (slow_tx, slow_rx) = mpsc::channel::<IconKey>();
         let (done_tx, done_rx) = mpsc::channel::<(IconKey, ColorImage)>();
-        let shared_rx = Arc::new(Mutex::new(job_rx));
 
-        for index in 0..ICON_WORKERS {
-            let rx = Arc::clone(&shared_rx);
-            let tx = done_tx.clone();
-            let ctx = ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("icon-worker-{index}"))
-                .spawn(move || {
-                    shell::init_worker_com();
-                    loop {
-                        let job = {
-                            let guard = rx.lock().unwrap();
-                            guard.recv()
-                        };
-                        let Ok(key) = job else { break };
-                        let image = shell::load_icon(&key);
-                        if tx.send((key, image)).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
-                    }
-                });
-        }
+        spawn_workers(ICON_WORKERS, "icon-worker", fast_rx, done_tx.clone(), ctx);
+        spawn_workers(ICON_SLOW_WORKERS, "icon-slow", slow_rx, done_tx, ctx);
 
         Self {
             cache: HashMap::new(),
             cache_bytes: 0,
             pending: HashSet::new(),
             tick: 0,
-            tx: job_tx,
+            tx_fast: fast_tx,
+            tx_slow: slow_tx,
             rx: done_rx,
         }
     }
@@ -125,9 +147,25 @@ impl IconManager {
             icon.last_used = self.tick;
             return Some(icon.texture.id());
         }
-        if self.pending.insert(key.clone()) {
-            let _ = self.tx.send(key.clone());
-        }
+        self.request(key.clone());
         None
+    }
+
+    /// 预取尚未进入视口的图标（滚动时不出现占位方块）。
+    pub fn prefetch(&mut self, key: &IconKey) {
+        if !self.cache.contains_key(key) {
+            self.request(key.clone());
+        }
+    }
+
+    fn request(&mut self, key: IconKey) {
+        if !self.pending.insert(key.clone()) {
+            return;
+        }
+        let slow = matches!(&key, IconKey::Path(path) if shell::is_slow_icon_path(path));
+        let tx = if slow { &self.tx_slow } else { &self.tx_fast };
+        if tx.send(key.clone()).is_err() {
+            self.pending.remove(&key);
+        }
     }
 }
