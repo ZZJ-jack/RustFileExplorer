@@ -52,7 +52,6 @@ publish\RustFileExplorer.exe
 - **异步图标缓存**：Shell 图标由 4 个后台工作线程提取并转为纹理缓存；普通文件按扩展名共享图标，断开的网络驱动器不会调用可能阻塞的 Shell 图标接口
 - **异步搜索**：Everything 查询在专用线程串行执行并做 120ms 输入防抖；单次最多生成 5000 条结果，同时显示真实命中总数与查询耗时
 - **非阻塞文件操作**：复制、剪切粘贴、删除到回收站均在后台线程执行
-- **Release 构建优化**：`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`
 
 ## 代码结构
 

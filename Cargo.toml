@@ -26,8 +26,9 @@ windows-sys = { version = "0.61.2", features = [
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+# 发布版追求快速迭代：关闭 fat LTO，改用 MSVC /OPT:REF /OPT:ICF 链接优化，链接速度更快且运行性能基本一致
+lto = false
+codegen-units = 16
 panic = "abort"
 strip = true
 

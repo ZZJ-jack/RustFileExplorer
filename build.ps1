@@ -44,7 +44,7 @@ function Write-Log([string]$Text, [string]$Color = 'Gray') {
 $exitCode = 0
 try {
     Write-Log ''
-    Write-Log ' [RustFileExplorer] 正在构建 Release 单文件（opt-level=3 + fat LTO）...' 'Cyan'
+    Write-Log ' [RustFileExplorer] 正在构建 Release 单文件（opt-level=3 + MSVC 链接优化）...' 'Cyan'
     Write-Log ''
 
     # 定位 cargo（提权后 PATH 可能与普通终端不同，增加用户目录兜底）
