@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, Pos2, TextureHandle, TextureOptions, ViewportCommand};
+use crate::egui::{self, ColorImage, Pos2, TextureHandle, TextureOptions, ViewportCommand};
 
 use crate::everything::{EverythingSearch, EverythingStatus, SearchRequest, SearchResponse};
 use crate::icons::IconManager;
@@ -251,6 +251,8 @@ pub enum MenuKind {
 pub struct MenuState {
     pub kind: MenuKind,
     pub pos: Pos2,
+    /// 打开菜单时的帧号；用于忽略“打开菜单”的同一次点击，避免菜单闪一下就关闭。
+    pub opened_frame: u64,
 }
 
 pub enum DialogState {
@@ -295,6 +297,8 @@ pub struct ExplorerApp {
     pub active: usize,
     pub next_tab_id: u64,
     pub next_token: u64,
+    /// 每帧递增的帧号，用于区分同一帧内的打开菜单点击。
+    pub frame_no: u64,
     /// 侧边栏使用的驱动器缓存。
     pub drives: Vec<Entry>,
     pub show_preview: bool,
@@ -321,8 +325,7 @@ pub struct ExplorerApp {
 }
 
 impl ExplorerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let ctx = &cc.egui_ctx;
+    pub fn new(ctx: &egui::Context) -> Self {
         crate::theme::install(ctx);
 
         let cli = CliOptions::parse();
@@ -350,6 +353,7 @@ impl ExplorerApp {
             active: 0,
             next_tab_id: 2,
             next_token: 1,
+            frame_no: 0,
             drives,
             show_preview: true,
             show_hidden: false,
@@ -494,6 +498,7 @@ impl ExplorerApp {
         let tab_id = tab.id;
         tab.location = location.clone();
         tab.clear_search();
+        tab.base_entries.clear();
         tab.selected.clear();
         tab.anchor = None;
         tab.view.clear();
@@ -1304,7 +1309,16 @@ impl ExplorerApp {
     }
 
     pub fn open_menu(&mut self, kind: MenuKind, pos: Pos2) {
-        self.menu = Some(MenuState { kind, pos });
+        self.menu = Some(MenuState { kind, pos, opened_frame: self.frame_no });
+    }
+
+    /// 点击同一工具条按钮时切换菜单开关；点击其他按钮时打开对应菜单。
+    pub fn toggle_menu(&mut self, kind: MenuKind, pos: Pos2) {
+        if matches!(&self.menu, Some(m) if m.kind == kind) {
+            self.menu = None;
+        } else {
+            self.open_menu(kind, pos);
+        }
     }
 
     // ------------------------------ 搜索 ------------------------------
@@ -1546,46 +1560,12 @@ impl ExplorerApp {
             return;
         }
         let elapsed = self.startup.elapsed().as_millis() as u64;
-        if !self.screenshot_requested {
-            // 等图标与预览加载完再截图，最多等 4 秒。
-            let ready_enough = elapsed >= self.cli.delay_ms;
-            if ready_enough {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
-                self.screenshot_requested = true;
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
+        if elapsed < self.cli.delay_ms {
+            ctx.request_repaint_after(Duration::from_millis(30));
             return;
         }
-        let image = ctx.input(|i| {
-            i.events.iter().find_map(|event| match event {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = image {
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let [w, h] = image.size;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|p| {
-                    let [r, g, b, a] = p.to_array();
-                    [r, g, b, a]
-                })
-                .collect();
-            match image::save_buffer(&target, &bytes, w as u32, h as u32, image::ColorType::Rgba8) {
-                Ok(()) => eprintln!("[screenshot] saved {} ({w}x{h})", target.display()),
-                Err(error) => eprintln!("[screenshot] failed: {error}"),
-            }
-            self.screenshot_done = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(30));
-        }
+        self.screenshot_done = true;
+        ctx.capture_and_close(target);
     }
 }
 
@@ -1671,8 +1651,9 @@ fn read_text_preview(path: &Path) -> Result<String, String> {
 // eframe 入口
 // ---------------------------------------------------------------------------
 
-impl eframe::App for ExplorerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl ExplorerApp {
+    pub fn frame(&mut self, ctx: &egui::Context) {
+        self.frame_no = self.frame_no.wrapping_add(1);
         self.icons.poll(ctx);
         self.poll_scanner();
         self.sync_everything_status();
@@ -1721,15 +1702,6 @@ impl eframe::App for ExplorerApp {
         }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let c = crate::theme::CONTENT_BG;
-        [
-            c.r() as f32 / 255.0,
-            c.g() as f32 / 255.0,
-            c.b() as f32 / 255.0,
-            1.0,
-        ]
-    }
 }
 
 #[allow(dead_code)]

@@ -1,6 +1,6 @@
 //! 左侧导航窗格：主文件夹、图库、固定文件夹、此电脑（含驱动器）与网络。
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2};
+use crate::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2};
 
 use super::{ellipsize, hit, paint_glyph, paint_shell_icon};
 use crate::app::ExplorerApp;
@@ -221,7 +221,7 @@ fn sidebar_item(ui: &mut Ui, app: &mut ExplorerApp, width: f32, spec: RowSpec<'_
         );
     }
 
-    let text_x = icon_rect.right() + 8.0;
+    let text_x = icon_rect.right() + 12.0;
     let text_right = if spec.pinned { row_rect.right() - 30.0 } else { row_rect.right() - 8.0 };
     let label = ellipsize(&painter, spec.label, theme::font(13.0), text_right - text_x);
     painter.text(

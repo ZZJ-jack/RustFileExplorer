@@ -1,6 +1,6 @@
 //! 右侧预览窗格：文件信息、图片预览、文本预览与驱动器摘要。
 
-use eframe::egui::{
+use crate::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, ScrollArea, Stroke, Ui, UiBuilder, Vec2,
 };
 

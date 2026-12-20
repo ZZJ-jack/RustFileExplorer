@@ -8,9 +8,10 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eframe::egui::ColorImage;
+use crate::egui::ColorImage;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -223,27 +224,44 @@ unsafe fn hicon_to_image(hicon: *mut c_void) -> Option<ColorImage> {
     result
 }
 
+/// Shell 图标提取全局串行锁：多个工作线程并发调用 SHGetFileInfoW 时，
+/// Shell 图标缓存冷启动偶尔会返回空图标或错乱结果，串行化后稳定得多。
+static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
+
 /// 加载真实文件系统路径的系统图标（32×32 大图标）。
 pub fn icon_for_path(path: &Path) -> Option<ColorImage> {
     let w = wide(&path.to_string_lossy());
+    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
+        // Shell 图标缓存冷启动时，并发调用 SHGetFileInfoW 偶尔会返回成功但
+        // hIcon 为空或位图尚未就绪。短暂重试几次，避免侧边栏和文件列表
+        // 永久落到占位图标上。
         let mut sfi: SHFILEINFOW = zeroed();
-        let ok = SHGetFileInfoW(
-            w.as_ptr(),
-            0,
-            &mut sfi,
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        );
-        if ok == 0 || sfi.hIcon.is_null() {
-            return None;
+        for attempt in 0..6 {
+            sfi = zeroed();
+            let ok = SHGetFileInfoW(
+                w.as_ptr(),
+                0,
+                &mut sfi,
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if ok != 0 && !sfi.hIcon.is_null() {
+                if let Some(image) = hicon_to_image(sfi.hIcon) {
+                    return Some(image);
+                }
+            }
+            if attempt < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1) as u64));
+            }
         }
-        hicon_to_image(sfi.hIcon)
+        None
     }
 }
 
 /// 通过 PIDL 加载已知文件夹（如“此电脑”“网络”）的系统图标。
 fn icon_for_known_folder(id: &GUID) -> Option<ColorImage> {
+    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
         let hr = SHGetKnownFolderIDList(id, 0, std::ptr::null_mut(), &mut pidl);
@@ -266,6 +284,38 @@ fn icon_for_known_folder(id: &GUID) -> Option<ColorImage> {
     }
 }
 
+/// 路径查询失败时的兜底：若路径对应某个系统已知文件夹（主文件夹 / 桌面 /
+/// 文档 / 下载 / 图片 / 音乐 / 视频），改用已知文件夹 PIDL 直接取图标。
+fn icon_for_known_folder_path(path: &Path) -> Option<ColorImage> {
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+        FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Videos,
+    };
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(|c| c == '\\' || c == '/')
+            .to_ascii_lowercase()
+    };
+    let target = norm(path);
+    let ids = [
+        &FOLDERID_Profile,
+        &FOLDERID_Desktop,
+        &FOLDERID_Documents,
+        &FOLDERID_Downloads,
+        &FOLDERID_Pictures,
+        &FOLDERID_Music,
+        &FOLDERID_Videos,
+    ];
+    for id in ids {
+        if let Some(known_path) = known_folder_path(id) {
+            if norm(&known_path) == target {
+                return icon_for_known_folder(id);
+            }
+        }
+    }
+    None
+}
+
 /// 仅按扩展名查询图标，不访问文件系统。
 pub fn icon_for_file_type(ext: &str, is_dir: bool) -> Option<ColorImage> {
     let dummy = if is_dir {
@@ -281,6 +331,7 @@ pub fn icon_for_file_type(ext: &str, is_dir: bool) -> Option<ColorImage> {
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
+    let _guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let mut sfi: SHFILEINFOW = zeroed();
         let ok = SHGetFileInfoW(
@@ -312,7 +363,9 @@ fn icon_stock_drive() -> Option<ColorImage> {
 /// 将任意 `IconKey` 解析为 32×32 RGBA 图像，在图标工作线程中执行。
 pub fn load_icon(key: &IconKey) -> ColorImage {
     let image = match key {
-        IconKey::Path(path) => icon_for_path(path),
+        IconKey::Path(path) => icon_for_path(path)
+            .or_else(|| icon_for_known_folder_path(path))
+            .or_else(|| if path.is_dir() { icon_for_file_type("", true) } else { None }),
         IconKey::FileType { ext, is_dir } => icon_for_file_type(ext, *is_dir),
         IconKey::Known(KnownIcon::ThisPc) => {
             icon_for_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ComputerFolder)
@@ -325,13 +378,29 @@ pub fn load_icon(key: &IconKey) -> ColorImage {
     image.unwrap_or_else(fallback_icon)
 }
 
-/// 系统无法返回图标时使用的 32×32 占位图。
+/// 系统无法返回图标时使用的 32×32 占位图：圆角蓝白渐变，避免在深色界面上
+/// 出现刺眼的纯白方块。
 fn fallback_icon() -> ColorImage {
     let mut rgba = vec![0u8; 32 * 32 * 4];
-    for y in 8..24 {
-        for x in 6..26 {
-            let i = (y * 32 + x) * 4;
-            rgba[i..i + 4].copy_from_slice(&[0xd0, 0xd0, 0xd0, 255]);
+    const LEFT: i32 = 4;
+    const RIGHT: i32 = 27;
+    const TOP: i32 = 4;
+    const BOTTOM: i32 = 27;
+    const R: f32 = 6.0;
+    for y in TOP..=BOTTOM {
+        for x in LEFT..=RIGHT {
+            // 圆角裁剪：离矩形角超过半径的像素跳过
+            let corner_x = (LEFT + R as i32).min(RIGHT - R as i32);
+            let corner_y = (TOP + R as i32).min(BOTTOM - R as i32);
+            let dx = if x < corner_x { (corner_x - x) as f32 } else if x > RIGHT - R as i32 { (x - (RIGHT - R as i32)) as f32 } else { 0.0 };
+            let dy = if y < corner_y { (corner_y - y) as f32 } else if y > BOTTOM - R as i32 { (y - (BOTTOM - R as i32)) as f32 } else { 0.0 };
+            if dx * dx + dy * dy > R * R { continue; }
+            let t = (y - TOP) as f32 / (BOTTOM - TOP) as f32;
+            let r = (0xe9 as f32 * (1.0 - t) + 0x9d as f32 * t).round() as u8;
+            let g = (0xf4 as f32 * (1.0 - t) + 0xc4 as f32 * t).round() as u8;
+            let b = (0xff as f32 * (1.0 - t) + 0xef as f32 * t).round() as u8;
+            let i = (y as usize * 32 + x as usize) * 4;
+            rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
         }
     }
     ColorImage::from_rgba_unmultiplied([32, 32], &rgba)

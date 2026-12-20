@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/logo.png" alt="RustFileExplorer logo" width="128" height="128">
+</p>
+
 # RustFileExplorer
 
-用 Rust 编写的 Windows 11 风格文件资源管理器预览版。界面参考 Windows 11 文件资源管理器的深色主题，默认使用 OpenGL（Glow）GPU 渲染（低内存占用），可选 wgpu/DX12 后端，支持后台并行扫描、异步系统图标缓存与 Everything 索引搜索。
+用 Rust 编写的 Windows 11 风格文件资源管理器预览版。界面参考 Windows 11 文件资源管理器的深色主题，使用原生 Win32 窗体 + Direct2D 渲染 + DirectWrite 文本，事件驱动按需重绘；支持后台并行扫描、异步系统图标缓存与 Everything 索引搜索。
 
 ## 一键构建
 
@@ -21,6 +25,10 @@ publish\RustFileExplorer.exe
 ## 功能预览
 
 - Windows 11 深色外观：标签栏、导航栏、面包屑地址栏、命令栏、左侧导航、驱动器磁贴、预览窗格、状态栏
+- 命令栏蓝白图标：新建为圆环加号，排序/查看等使用 Fluent 图标与浅蓝白配色；所有悬浮提示在鼠标停留 600ms 后才显示
+- 加载反馈只在左下角状态栏显示“正在扫描…”，切换目录时主内容区不再闪现居中提示
+- 紧凑布局：此电脑驱动器磁贴（260×64）收紧行距与分组间距，侧边栏文字略微右移，详细信息视图去掉表头下方横线
+- 专属 Logo 图标：`assets/logo.png` 由矢量源渲染，打包为多尺寸 `assets/logo.ico` 并由 `build.rs` 嵌入 exe，用作窗口 / 任务栏 / 文件图标
 - 多标签页（`Ctrl+T` 新建、`Ctrl+W` 关闭、点击标签切换）
 - 此电脑：本地磁盘 + 网络位置分组，容量进度条与三位有效数字容量显示，断开的网络驱动器显示红叉
 - 文件夹浏览：详细信息视图（虚拟滚动）与大图标视图（虚拟网格），支持排序、隐藏项目开关
@@ -45,29 +53,37 @@ publish\RustFileExplorer.exe
 
 ## 性能设计
 
-- **GPU 渲染（默认 OpenGL）**：egui 的 2D 自绘界面默认走 OpenGL（Glow）后端，常驻内存约 140 MB；设置环境变量 `RFE_RENDERER=wgpu` 可切换为 wgpu + DirectX 12（已配置 `MemoryHints::MemoryUsage`，避免默认的 256 MiB + 64 MiB 预留块），任一后端初始化失败会自动回退到另一个
+- **Direct2D / DirectWrite 渲染**：Win32 窗口 + `ID2D1HwndRenderTarget` 持久化设备上下文，空闲不重绘，输入/后台任务完成时按需 Invalidate；`EndDraw` 返回 `D2DERR_RECREATE_TARGET` 时丢弃并重建目标及全部位图/笔刷
+- **无白框窗口**：无边框窗口全程拦截 `WM_NCCALCSIZE`/`WM_NCACTIVATE`/`WM_NCPAINT` 等非客户区消息，关闭 DWM 圆角、边框与浅色标题栏，并用与内容区同色的画刷擦除背景，避免激活切换或缩放时偶发白边/白底
 - **后台并行扫描**：目录枚举在独立线程执行；条目数 ≥ 256 时按 CPU 核心数分块并行读取元数据
 - **扫描结果带 token**：快速连续导航时，过期请求的结果会被直接丢弃，不会出现“旧目录覆盖新目录”
 - **虚拟化列表**：详细信息视图使用 `ScrollArea::show_rows`，大图标视图只布局可视区域内的磁贴，十万级条目依然只绘制可见行
-- **异步图标缓存（有界 LRU）**：Shell 图标由 4 个后台工作线程提取并转为纹理缓存，最多保留 384 个纹理、超出后按最近最少使用淘汰并释放；普通文件按扩展名共享图标，断开的网络驱动器不会调用可能阻塞的 Shell 图标接口
+- **异步图标缓存（字节预算 + LRU）**：Shell 图标由 4 个后台工作线程提取并转为 `ID2D1Bitmap`，按原始 RGBA 字节计费（8 MiB 上限），超出后淘汰最近最少使用的位图；位图创建后立即丢弃 CPU 端 RGBA 副本；图标提取对 Shell 冷启动返回空 HICON 做短暂重试
+- **预览图独立管理**：右侧预览缩略图单独持有生命周期（最大 560×420），切换选中项即释放旧纹理，不混入图标缓存；文本预览走 DirectWrite 绘制
 - **异步搜索**：Everything 查询在专用线程串行执行并做 120ms 输入防抖；单次最多生成 5000 条结果，同时显示真实命中总数与查询耗时
 - **非阻塞文件操作**：复制、剪切粘贴、删除到回收站均在后台线程执行
 
 ## 代码结构
 
 ```text
+assets/
+├── logo.png       应用 Logo（512×512 RGBA 透明背景）
+└── logo.ico       多尺寸图标（16/24/32/48/64/128/256），用于嵌入 exe 资源
+build.rs           嵌入 Windows 清单与 Logo 图标资源
 src/
-├── main.rs        入口：窗口配置、OpenGL 默认渲染与 wgpu 可选/自动回退
+├── main.rs        入口：解析命令行并启动平台层
+├── platform.rs    Win32 窗口/消息循环（事件驱动）、DPI、截图、剪贴板
+├── egui.rs        兼容 egui 风格的立即模式 UI 薄层 + Direct2D/DirectWrite 后端
 ├── app.rs         应用状态、标签页、导航历史、选择、文件操作、快捷键、预览调度
 ├── model.rs       领域模型：位置、条目、驱动器、排序、容量/大小格式化
 ├── shell.rs       Win32 封装：图标提取、驱动器枚举、Shell 打开、回收站、自然排序、时间格式化
 ├── everything.rs  查找本机 Everything 组件并通过 IPC 搜索（独立工作线程）
-├── icons.rs       异步图标工作线程池与纹理缓存
+├── icons.rs       异步图标工作线程池与按字节限制的 LRU 缓存
 ├── scanner.rs     后台目录扫描（大目录并行读取元数据）
 ├── ops.rs         新建/复制/移动/删除等文件操作与后台任务
-├── theme.rs       配色、字体、Fluent 图标字形、布局常量、应用图标
+├── theme.rs       配色、圆角、间距、字体大小、Fluent 图标字形
 └── ui/
-    ├── mod.rs     顶层布局、标题/标签栏、导航栏、命令栏、状态栏、通用绘制辅助
+    ├── mod.rs     顶层布局、标题/标签栏、导航栏、命令栏、状态栏
     ├── sidebar.rs 左侧导航窗格
     ├── content.rs 此电脑磁贴、详细信息视图、大图标视图、搜索/空/错误状态
     ├── preview.rs 预览窗格

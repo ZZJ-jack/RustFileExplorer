@@ -8,7 +8,7 @@ mod overlays;
 mod preview;
 mod sidebar;
 
-use eframe::egui::{
+use crate::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportCommand,
 };
@@ -632,6 +632,37 @@ fn command_width(spec: &CommandSpec<'_>) -> f32 {
     width + 10.0
 }
 
+/// 绘制命令栏图标：新建使用蓝白双色圆环加号（贴近 Windows 11 资源管理器），
+/// 其余沿用 Fluent 图标字形。
+fn paint_command_icon(painter: &Painter, center: Pos2, icon: &str, color: Color32) {
+    if icon == glyph::ADD {
+        let rect = Rect::from_center_size(center, Vec2::new(15.0, 15.0));
+        let ring = if color == theme::TOOLBAR_FG || color == theme::TOOLBAR_FG_HOVER {
+            theme::ACCENT
+        } else {
+            color
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.3_f32, ring),
+            StrokeKind::Inside,
+        );
+        let arm = 3.6;
+        let stroke = Stroke::new(1.4_f32, color);
+        painter.line_segment(
+            [Pos2::new(center.x - arm, center.y), Pos2::new(center.x + arm, center.y)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(center.x, center.y - arm), Pos2::new(center.x, center.y + arm)],
+            stroke,
+        );
+        return;
+    }
+    paint_glyph(painter, center, icon, 17.0, color);
+}
+
 fn draw_command_item(
     ui: &mut Ui,
     painter: &Painter,
@@ -646,11 +677,12 @@ fn draw_command_item(
     } else if hovered {
         painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 16));
     }
-    let color = if spec.enabled { theme::TEXT } else { theme::TEXT_DISABLED };
-    let label_color = if spec.enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+    let enabled_color = if hovered { theme::TOOLBAR_FG_HOVER } else { theme::TOOLBAR_FG };
+    let color = if spec.enabled { if spec.active { theme::ACCENT } else { enabled_color } } else { theme::TEXT_DISABLED };
+    let label_color = if spec.enabled { enabled_color } else { theme::TEXT_DISABLED };
     let mut x = rect.left() + 12.0;
     let center_y = rect.center().y;
-    paint_glyph(painter, Pos2::new(x + 10.0, center_y), spec.icon, 17.0, color);
+    paint_command_icon(painter, Pos2::new(x + 10.0, center_y), spec.icon, color);
     x += 20.0;
     if let Some(label) = spec.label {
         x += 6.0;
@@ -706,7 +738,7 @@ fn draw_commandbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::C
     let new_w = command_width(&new_spec);
     let new_rect = item_rect(x, new_w);
     if draw_command_item(ui, &painter, new_rect, &new_spec, ctx) {
-        app.open_menu(MenuKind::New, Pos2::new(new_rect.left(), rect.bottom() + 2.0));
+        app.toggle_menu(MenuKind::New, Pos2::new(new_rect.left(), rect.bottom() + 2.0));
     }
     x += new_w + 4.0;
 
@@ -735,7 +767,11 @@ fn draw_commandbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::C
         if resp.hovered() && enabled {
             painter.rect_filled(btn_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 16));
         }
-        let color = if enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+        let color = if enabled {
+            if resp.hovered() { theme::TOOLBAR_FG_HOVER } else { theme::TOOLBAR_FG }
+        } else {
+            theme::TEXT_DISABLED
+        };
         paint_glyph(&painter, btn_rect.center(), icon, 17.0, color);
         if resp.clicked() && enabled {
             match kind {
@@ -765,7 +801,7 @@ fn draw_commandbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::C
     let sort_w = command_width(&sort_spec);
     let sort_rect = item_rect(x, sort_w);
     if draw_command_item(ui, &painter, sort_rect, &sort_spec, ctx) {
-        app.open_menu(MenuKind::Sort, Pos2::new(sort_rect.left(), rect.bottom() + 2.0));
+        app.toggle_menu(MenuKind::Sort, Pos2::new(sort_rect.left(), rect.bottom() + 2.0));
     }
     x += sort_w + 2.0;
 
@@ -782,7 +818,7 @@ fn draw_commandbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::C
     let view_w = command_width(&view_spec);
     let view_rect = item_rect(x, view_w);
     if draw_command_item(ui, &painter, view_rect, &view_spec, ctx) {
-        app.open_menu(MenuKind::View, Pos2::new(view_rect.left(), rect.bottom() + 2.0));
+        app.toggle_menu(MenuKind::View, Pos2::new(view_rect.left(), rect.bottom() + 2.0));
     }
     x += view_w + 2.0;
 
@@ -800,9 +836,10 @@ fn draw_commandbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::C
             },
         );
     }
-    paint_glyph(&painter, more_rect.center(), glyph::MORE, 17.0, theme::TEXT);
+    let more_color = if more_resp.hovered() { theme::TOOLBAR_FG_HOVER } else { theme::TOOLBAR_FG };
+    paint_glyph(&painter, more_rect.center(), glyph::MORE, 17.0, more_color);
     if more_resp.clicked() {
-        app.open_menu(MenuKind::More, Pos2::new(more_rect.left(), rect.bottom() + 2.0));
+        app.toggle_menu(MenuKind::More, Pos2::new(more_rect.left(), rect.bottom() + 2.0));
     }
 
     // 右侧预览窗格开关
@@ -850,7 +887,7 @@ fn draw_statusbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Co
             format!("找到 {} 个项目 | Everything {:.1} ms", tab.search_total, tab.search_ms)
         }
     } else if tab.loading && tab.base_entries.is_empty() {
-        "正在加载…".to_owned()
+        "正在扫描…".to_owned()
     } else {
         let count = tab.view.len();
         let mut s = format!("{count} 个项目");

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{
+use crate::egui::{
     self, Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
@@ -230,7 +230,9 @@ fn draw_menu(app: &mut ExplorerApp, ctx: &egui::Context, screen: Rect) {
             .as_ref()
             .map(|m| m.kind == menu.kind && m.pos == menu.pos)
             .unwrap_or(false);
+        // 打开菜单的那一次点击发生在同一帧，不能立刻按“点击外部”关闭，否则菜单会闪一下就消失。
         if same_menu
+            && app.frame_no > menu.opened_frame
             && ctx.input(|i| {
                 i.pointer.any_click()
                     && i.pointer

@@ -10,25 +10,27 @@ use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
+use crate::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 
 use crate::model::IconKey;
 use crate::shell;
 
 const ICON_WORKERS: usize = 4;
 
-/// 图标纹理缓存上限。普通文件/文件夹按扩展名共享少量纹理，但 exe/lnk/ico
-/// 等使用内嵌图标的文件每个都对应独立纹理；无限缓存会让纹理随浏览目录数
-/// 持续增长，因此超过上限后按最近最少使用（LRU）淘汰并释放纹理。
-const ICON_CACHE_LIMIT: usize = 384;
+/// 图标缓存字节上限（8 MiB）。普通文件/文件夹按扩展名共享少量纹理，但
+/// exe/lnk/ico 等使用内嵌图标的文件每个都对应独立纹理；缓存按原始 RGBA
+/// 字节数计费，超出预算后按最近最少使用（LRU）淘汰并释放纹理。
+const ICON_CACHE_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
 struct CachedIcon {
     texture: TextureHandle,
     last_used: u64,
+    bytes: usize,
 }
 
 pub struct IconManager {
     cache: HashMap<IconKey, CachedIcon>,
+    cache_bytes: usize,
     pending: HashSet<IconKey>,
     tick: u64,
     tx: Sender<IconKey>,
@@ -66,6 +68,7 @@ impl IconManager {
 
         Self {
             cache: HashMap::new(),
+            cache_bytes: 0,
             pending: HashSet::new(),
             tick: 0,
             tx: job_tx,
@@ -76,25 +79,30 @@ impl IconManager {
     /// 上传工作线程完成的结果，每帧调用一次。
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((key, image)) = self.rx.try_recv() {
+            let bytes = image.size[0] * image.size[1] * 4;
             let mut hasher = DefaultHasher::new();
             key.hash(&mut hasher);
             let name = format!("icon-{:x}", hasher.finish());
             let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
             self.tick = self.tick.wrapping_add(1);
-            self.cache.insert(
+            if let Some(old) = self.cache.insert(
                 key.clone(),
                 CachedIcon {
                     texture,
                     last_used: self.tick,
+                    bytes,
                 },
-            );
+            ) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+            }
+            self.cache_bytes += bytes;
             self.pending.remove(&key);
         }
         self.evict_overflow();
     }
 
     fn evict_overflow(&mut self) {
-        while self.cache.len() > ICON_CACHE_LIMIT {
+        while self.cache_bytes > ICON_CACHE_BUDGET_BYTES {
             let Some(oldest) = self
                 .cache
                 .iter()
@@ -103,8 +111,10 @@ impl IconManager {
             else {
                 break;
             };
-            // 从缓存移除后 TextureHandle 被丢弃，egui 会在下一帧释放对应纹理。
-            self.cache.remove(&oldest);
+            // 从缓存移除后 TextureHandle 被丢弃，后端会在下一帧释放对应位图。
+            if let Some(old) = self.cache.remove(&oldest) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+            }
         }
     }
 

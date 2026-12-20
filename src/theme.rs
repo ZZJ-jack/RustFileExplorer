@@ -3,11 +3,7 @@
 //! 所有颜色与字形集中在一个模块中，便于整体换肤，
 //! 并保证每个界面使用同一套配色。
 
-use std::borrow::Cow;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
-
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle};
+use crate::egui::{Color32, FontFamily, FontId};
 
 // ---------------------------------------------------------------------------
 // 配色（取样自 Windows 11 文件资源管理器深色模式）
@@ -38,6 +34,9 @@ pub const PRESSED: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
 pub const SELECTED: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
 
 pub const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf2);
+/// 工具条按钮前景色：冷调蓝白，替代刺眼的纯白图标与文字。
+pub const TOOLBAR_FG: Color32 = Color32::from_rgb(0xcf, 0xe3, 0xff);
+pub const TOOLBAR_FG_HOVER: Color32 = Color32::from_rgb(0xe6, 0xf2, 0xff);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xa8, 0xa8, 0xa8);
 pub const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x86, 0x86, 0x86);
 pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x5e, 0x5e, 0x5e);
@@ -97,7 +96,7 @@ pub mod glyph {
     pub const SHARE: &str = "\u{E72D}";
     pub const DELETE: &str = "\u{E74D}";
     pub const SORT: &str = "\u{E8CB}";
-    pub const VIEW: &str = "\u{E890}";
+    pub const VIEW: &str = "\u{E8FD}";
     pub const PREVIEW: &str = "\u{E8A1}";
     pub const PIN: &str = "\u{E718}";
     pub const CHECK: &str = "\u{E73E}";
@@ -106,160 +105,12 @@ pub mod glyph {
     pub const ERROR: &str = "\u{E783}";
 }
 
+// 字体（由 DirectWrite 渲染，字体族在 egui.rs 后端中按 Proportial / Icon 选择）
 // ---------------------------------------------------------------------------
-// 字体
-// ---------------------------------------------------------------------------
 
-pub fn icon_family() -> FontFamily {
-    static FAMILY: OnceLock<FontFamily> = OnceLock::new();
-    FAMILY
-        .get_or_init(|| FontFamily::Name(Arc::from("fluent_icons")))
-        .clone()
-}
+pub fn font(size: f32) -> FontId { FontId::proportional(size) }
 
-pub fn font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
-}
+pub fn icon_font(size: f32) -> FontId { FontId::new(size, FontFamily::Icon) }
 
-pub fn icon_font(size: f32) -> FontId {
-    FontId::new(size, icon_family())
-}
-
-fn read_font(file: &str) -> Option<Vec<u8>> {
-    let path = Path::new("C:\\Windows\\Fonts").join(file);
-    std::fs::read(path).ok()
-}
-
-/// 安装 Segoe UI、微软雅黑 UI 与 Segoe Fluent Icons 字体，并设置扁平化
-/// 深色样式；启动时调用一次即可。
-pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-
-    let mut proportional = Vec::new();
-    if let Some(bytes) = read_font("segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_ui".into(), Arc::new(FontData::from_owned(bytes)));
-        proportional.push("segoe_ui".to_owned());
-    }
-    if let Some(bytes) = read_font("msyh.ttc") {
-        fonts.font_data.insert(
-            "msyh".into(),
-            Arc::new(FontData {
-                font: Cow::Owned(bytes),
-                index: 0,
-                tweak: Default::default(),
-            }),
-        );
-        proportional.push("msyh".to_owned());
-    }
-    // 保留 egui 内置字体，作为生僻字形的最后兜底。
-    for name in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
-        if fonts.font_data.contains_key(name) {
-            proportional.push(name.to_owned());
-        }
-    }
-    if !proportional.is_empty() {
-        fonts.families.insert(FontFamily::Proportional, proportional);
-    }
-
-    if let Some(bytes) = read_font("SegoeIcons.ttf").or_else(|| read_font("segmdl2.ttf")) {
-        fonts
-            .font_data
-            .insert("fluent_icons".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .insert(icon_family(), vec!["fluent_icons".to_owned()]);
-    }
-
-    ctx.set_fonts(fonts);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(0.0, 0.0);
-    style.spacing.button_padding = egui::vec2(0.0, 0.0);
-    style.spacing.interact_size = egui::vec2(0.0, 0.0);
-    style.spacing.scroll.bar_width = 8.0;
-    style.spacing.scroll.floating = false;
-    style.text_styles.insert(TextStyle::Body, font(13.0));
-    style.text_styles.insert(TextStyle::Button, font(13.0));
-    style.text_styles.insert(TextStyle::Small, font(12.0));
-    style.text_styles.insert(TextStyle::Heading, font(17.0));
-    style.text_styles.insert(TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace));
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(TEXT);
-    visuals.panel_fill = CONTENT_BG;
-    visuals.window_fill = DIALOG_BG;
-    visuals.extreme_bg_color = FIELD_BG;
-    visuals.faint_bg_color = Color32::TRANSPARENT;
-    visuals.code_bg_color = FIELD_BG;
-    visuals.selection.bg_fill = ACCENT_DIM;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.noninteractive.bg_fill = CONTENT_BG;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
-    visuals.widgets.hovered.bg_fill = HOVER_STRONG;
-    visuals.widgets.hovered.weak_bg_fill = HOVER_STRONG;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
-    visuals.widgets.active.bg_fill = PRESSED;
-    visuals.widgets.active.weak_bg_fill = PRESSED;
-    visuals.widgets.active.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
-    visuals.window_stroke = Stroke::new(1.0_f32, DIALOG_BORDER);
-    visuals.window_corner_radius = egui::CornerRadius::same(8);
-    visuals.menu_corner_radius = egui::CornerRadius::same(6);
-    style.visuals = visuals;
-
-    ctx.set_style(style);
-}
-
-/// 生成清晰的 64×64 应用图标（蓝色圆角底 + 白色文件夹），
-/// 无需附带二进制资源即可让任务栏图标更自然。
-pub fn app_icon() -> egui::IconData {
-    const S: usize = 64;
-    let mut rgba = vec![0u8; S * S * 4];
-    let put = |buf: &mut [u8], x: usize, y: usize, c: [u8; 4]| {
-        let i = (y * S + x) * 4;
-        buf[i..i + 4].copy_from_slice(&c);
-    };
-    for y in 0..S {
-        for x in 0..S {
-            // 圆角方形遮罩
-            let r = 14.0f32;
-            let cx = (x as f32 + 0.5).clamp(r, S as f32 - r);
-            let cy = (y as f32 + 0.5).clamp(r, S as f32 - r);
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            if dx * dx + dy * dy > r * r {
-                continue;
-            }
-            // 竖向蓝色渐变
-            let t = y as f32 / S as f32;
-            let c = [
-                (0x2f as f32 + (0x1c - 0x2f) as f32 * t) as u8,
-                (0x8b as f32 + (0x5c - 0x8b) as f32 * t) as u8,
-                (0xf0 as f32 + (0xd8 - 0xf0) as f32 * t) as u8,
-                255,
-            ];
-            put(&mut rgba, x, y, c);
-        }
-    }
-    // 文件夹主体
-    for y in 22..46 {
-        for x in 12..52 {
-            let inside_tab = y >= 16 && y < 23 && x >= 12 && x < 30;
-            let inside_body = y >= 22 && y <= 46 && x >= 12 && x <= 52;
-            let corner_cut = y >= 44 && (x < 15 || x > 49);
-            if (inside_tab || inside_body) && !corner_cut {
-                let shade = if y < 28 { [0xff, 0xee, 0xd2, 255] } else { [0xff, 0xff, 0xff, 255] };
-                put(&mut rgba, x, y, shade);
-            }
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: S as u32,
-        height: S as u32,
-    }
-}
+/// 保留入口：字体由 Direct2D/DirectWrite 后端统一管理，无需额外安装。
+pub fn install(_ctx: &crate::egui::Context) {}

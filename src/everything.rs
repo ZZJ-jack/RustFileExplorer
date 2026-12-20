@@ -489,7 +489,7 @@ pub struct EverythingSearch {
 }
 
 impl EverythingSearch {
-    pub fn new(ctx: eframe::egui::Context) -> Self {
+    pub fn new(ctx: crate::egui::Context) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<SearchRequest>();
         let (res_tx, res_rx) = mpsc::channel::<SearchResponse>();
         let status = Arc::new(Mutex::new(EverythingStatus::NotRunning));

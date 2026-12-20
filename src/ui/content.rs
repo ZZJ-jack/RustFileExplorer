@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{
+use crate::egui::{
     self, Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
 };
@@ -37,7 +37,7 @@ pub(crate) fn draw_content(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: 
         if let Some(err) = search_error {
             if !has_results {
                 if searching {
-                    draw_message(app, ui, rect, None, "正在搜索…", None, None);
+                    // 搜索进行中：中部保持空白，仅由左下角状态栏显示提示
                 } else {
                     draw_error_state(app, ui, rect, &err);
                 }
@@ -45,7 +45,7 @@ pub(crate) fn draw_content(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: 
             }
         }
         if searching && !has_results {
-            draw_message(app, ui, rect, None, "正在搜索…", Some("正在通过 Everything 索引查找文件"), None);
+            // 搜索进行中：中部不闪提示，左下角状态栏已有“正在搜索…”
             return;
         }
         if !has_results && !searching {
@@ -67,23 +67,36 @@ pub(crate) fn draw_content(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: 
     // 3. 此电脑 / 网络
     match &location {
         Location::ThisPC => {
-            if app.tabs[idx].base_entries.is_empty() && loading {
-                draw_message(app, ui, rect, None, "正在加载…", None, None);
+            if app.tabs[idx].base_entries.is_empty() {
+                if !loading {
+                    draw_message(
+                        app,
+                        ui,
+                        rect,
+                        Some(glyph::INFO),
+                        "没有可显示的驱动器",
+                        Some("未检测到本地磁盘或网络位置。"),
+                        None,
+                    );
+                }
+                // 加载中不画中部提示，仅保留左下角状态栏
             } else {
                 draw_drives(app, ui, rect, ctx, false);
             }
             return;
         }
         Location::Network => {
-            draw_drives(app, ui, rect, ctx, true);
+            if !(app.tabs[idx].base_entries.is_empty() && loading) {
+                draw_drives(app, ui, rect, ctx, true);
+            }
             return;
         }
         _ => {}
     }
 
     // 4. 普通文件夹
+    // 加载中不在中部显示提示，只由左下角状态栏提示，避免大目录切换时闪动。
     if loading && app.tabs[idx].base_entries.is_empty() {
-        draw_message(app, ui, rect, None, "正在加载…", None, None);
         return;
     }
     if app.tabs[idx].view.is_empty() {
@@ -237,34 +250,33 @@ fn draw_drives(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let width = ui.available_width();
-                let pad_x = 14.0f32;
-                let tile_w = 272.0f32;
-                let tile_h = 72.0f32;
-                let gap_x = 4.0f32;
-                let gap_y = 2.0f32;
+                let pad_x = 10.0f32;
+                let tile_w = 260.0f32;
+                let tile_h = 64.0f32;
+                let gap_x = 3.0f32;
+                let gap_y = 0.0f32;
                 let cols = (((width - pad_x * 2.0 + gap_x) / (tile_w + gap_x)).floor() as usize).max(1);
 
-                if !network_only {
+                if !network_only && !local.is_empty() {
                     section_header(ui, width, "设备和驱动器");
                     drive_rows(app, ui, width, &local, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx);
                 }
                 if !network.is_empty() {
-                    ui.allocate_space(Vec2::new(width, 10.0));
                     section_header(ui, width, "网络位置");
                     drive_rows(app, ui, width, &network, pad_x, tile_w, tile_h, gap_x, gap_y, cols, ctx);
                 }
-                ui.allocate_space(Vec2::new(width, 16.0));
+                ui.allocate_space(Vec2::new(width, 6.0));
             });
     });
 }
 
 fn section_header(ui: &mut Ui, width: f32, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
     let painter = ui.painter();
     let cy = rect.center().y;
-    paint_glyph(painter, Pos2::new(rect.left() + 18.0, cy), glyph::CHEVRON_DOWN, 8.0, theme::TEXT_SECONDARY);
+    paint_glyph(painter, Pos2::new(rect.left() + 12.0, cy), glyph::CHEVRON_DOWN, 8.0, theme::TEXT_SECONDARY);
     painter.text(
-        Pos2::new(rect.left() + 32.0, cy),
+        Pos2::new(rect.left() + 26.0, cy),
         Align2::LEFT_CENTER,
         label,
         theme::font(13.0),
@@ -293,7 +305,7 @@ fn drive_rows(
         let _ = row_index;
         for (col, entry) in chunk.iter().enumerate() {
             let tile_rect = Rect::from_min_size(
-                Pos2::new(row_rect.left() + pad_x + col as f32 * (tile_w + gap_x), row_rect.top() + 1.0),
+                Pos2::new(row_rect.left() + pad_x + col as f32 * (tile_w + gap_x), row_rect.top()),
                 Vec2::new(tile_w, tile_h),
             );
             let selected = app.tabs[idx].selected.contains(&entry.path);
@@ -306,7 +318,7 @@ fn drive_rows(
             }
 
             // 图标（未连接的网盘由壳层图标 + 手绘红叉组成，避免访问断开的网络路径）
-            let icon_rect = Rect::from_min_size(Pos2::new(tile_rect.left() + 4.0, tile_rect.top() + 13.0), Vec2::new(40.0, 40.0));
+            let icon_rect = Rect::from_min_size(Pos2::new(tile_rect.left() + 6.0, tile_rect.top() + 12.0), Vec2::new(40.0, 40.0));
             paint_shell_icon(app, &painter, &entry.icon_key(), icon_rect);
             if entry.is_unavailable_network_drive() {
                 paint_red_cross(&painter, Pos2::new(icon_rect.right() - 8.0, icon_rect.bottom() - 8.0));
@@ -315,7 +327,7 @@ fn drive_rows(
             let text_x = tile_rect.left() + 56.0;
             let name = ellipsize(&painter, &entry.name, theme::font(13.0), tile_w - 56.0 - 14.0);
             painter.text(
-                Pos2::new(text_x, tile_rect.top() + 13.0),
+                Pos2::new(text_x, tile_rect.top() + 12.0),
                 Align2::LEFT_CENTER,
                 name,
                 theme::font(13.0),
@@ -324,8 +336,8 @@ fn drive_rows(
 
             if let Some(info) = &entry.drive {
                 if info.available && info.total > 0 {
-                    let bar_w = tile_w - 56.0 - 18.0;
-                    let bar_rect = Rect::from_min_size(Pos2::new(text_x, tile_rect.top() + 26.0), Vec2::new(bar_w, 7.0));
+                    let bar_w = tile_w - 56.0 - 16.0;
+                    let bar_rect = Rect::from_min_size(Pos2::new(text_x, tile_rect.top() + 25.0), Vec2::new(bar_w, 7.0));
                     painter.rect_filled(bar_rect, CornerRadius::same(3), theme::DRIVE_TRACK);
                     let used_w = (bar_w * info.used_fraction()).max(if info.used() > 0 { 4.0 } else { 0.0 });
                     if used_w > 0.0 {
@@ -334,7 +346,7 @@ fn drive_rows(
                     }
                     let summary = ellipsize(&painter, &info.summary(), theme::font(12.0), tile_w - 56.0 - 14.0);
                     painter.text(
-                        Pos2::new(text_x, tile_rect.top() + 46.0),
+                        Pos2::new(text_x, tile_rect.top() + 43.0),
                         Align2::LEFT_CENTER,
                         summary,
                         theme::font(12.0),
@@ -452,10 +464,6 @@ fn draw_details(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Cont
             theme::TEXT_SECONDARY,
         );
     }
-    painter.line_segment(
-        [Pos2::new(header_rect.left(), header_rect.bottom() - 0.5), Pos2::new(header_rect.right(), header_rect.bottom() - 0.5)],
-        Stroke::new(1.0_f32, theme::BORDER),
-    );
 
     let rows_rect = Rect::from_min_max(Pos2::new(rect.left(), header_rect.bottom()), rect.max);
 
