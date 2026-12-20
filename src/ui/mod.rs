@@ -386,9 +386,12 @@ fn draw_navbar(app: &mut ExplorerApp, ui: &mut Ui, rect: Rect, ctx: &egui::Conte
     let editing = app.addr_edit.is_some();
     if editing {
         painter.rect_stroke(addr_rect, CornerRadius::same(4), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
+        // 原生单行 EDIT 文本视觉偏上：高度收窄到 20px 并在地址栏内垂直居中，再下移 1px 补偿基线。
+        let edit_h = 20.0;
+        let cy = addr_rect.center().y + 1.0;
         let edit_rect = Rect::from_min_max(
-            Pos2::new(addr_rect.left() + 34.0, addr_rect.top() + 1.0),
-            Pos2::new(addr_rect.right() - 6.0, addr_rect.bottom() - 1.0),
+            Pos2::new(addr_rect.left() + 34.0, cy - edit_h / 2.0),
+            Pos2::new(addr_rect.right() - 6.0, cy + edit_h / 2.0),
         );
         let text = app.addr_edit.as_ref().map(|s| s.text.clone()).unwrap_or_default();
         crate::platform::edit_begin(crate::platform::EditKind::Address, edit_rect, &text, crate::platform::ui_scale());

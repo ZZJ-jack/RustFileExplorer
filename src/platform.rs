@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, EndPaint, FillRect, InvalidateRect,
-    ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, DEFAULT_QUALITY, HBRUSH, HDC, PAINTSTRUCT,
+    ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DeleteObject, GetDC, GetTextFaceW, ReleaseDC, SelectObject, HBRUSH, HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
@@ -43,6 +43,43 @@ thread_local! {
 }
 
 pub fn ui_scale() -> f32 { PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0)) }
+
+/// 创建与 D2D 一致的无点阵字体：依次尝试候选，用 GetTextFaceW 验证实际选中的字体，
+/// 避免 GDI 因 charset/字体名不匹配把中文 fallback 到点阵宋体。
+unsafe fn create_edit_font(size: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    use windows::Win32::Graphics::Gdi::HFONT;
+    // GDI 里 "Microsoft YaHei"（不带 UI）对中文最稳；"Microsoft YaHei UI" 在某些机器上
+    // 中文会 fallback 到点阵宋体，导致与 DirectWrite 渲染的界面字体明显不同。
+    let candidates = [w!("Microsoft YaHei"), w!("微软雅黑"), w!("Microsoft YaHei UI"), w!("Segoe UI")];
+    let mut first: Option<HFONT> = None;
+    let mut log = String::new();
+    for face in candidates {
+        let font = CreateFontW(
+            -size, 0, 0, 0, 400, 0, 0, 0,
+            DEFAULT_CHARSET.0 as u32, 4, 0, CLEARTYPE_QUALITY.0 as u32, 0, face,
+        );
+        if first.is_none() { first = Some(font); }
+        let dc = GetDC(HWND(std::ptr::null_mut()));
+        if !dc.0.is_null() {
+            let prev = SelectObject(dc, font);
+            let mut buf = [0u16; 128];
+            let n = GetTextFaceW(dc, Some(&mut buf));
+            let name = if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() };
+            log.push_str(&format!("请求 {face:?} -> 实际 {name}\n"));
+            let _ = SelectObject(dc, prev);
+            let _ = ReleaseDC(HWND(std::ptr::null_mut()), dc);
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("yahei") || lower.contains("雅黑") || lower.contains("segoe") {
+                let _ = std::fs::write("rfe_font.log", &log);
+                return font;
+            }
+        }
+        let _ = DeleteObject(font);
+    }
+    log.push_str("未找到雅黑，使用第一个候选\n");
+    let _ = std::fs::write("rfe_font.log", &log);
+    first.unwrap()
+}
 
 fn edit_get_text(hwnd: HWND) -> String {
     unsafe {
@@ -124,6 +161,8 @@ pub fn edit_begin(kind: EditKind, rect: egui::Rect, text: &str, scale: f32) {
             let _ = SetWindowTextW(hwnd, windows::core::PCWSTR::from_raw(wide.as_ptr()));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetFocus(hwnd);
+            // 点击地址框等进入编辑时直接全选，输入即替换。
+            let _ = SendMessageW(hwnd, 0x00B1u32, WPARAM(0), LPARAM(-1isize));
             EDIT_STATE.with(|c| { if let Some(st) = c.borrow_mut().as_mut() { st.shown = true; } });
         }
     }
@@ -157,9 +196,9 @@ unsafe extern "system" fn edit_subproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_KILLFOCUS => {
-            // 点击 EDIT 以外区域时主窗口 SetFocus 夺回焦点，这里提交并隐藏。
+            // 点击 EDIT 以外区域只取消编辑、不跳转；提交仅由回车/Tab 触发。
             if let Ok(parent) = GetParent(hwnd) {
-                let _ = PostMessageW(parent, WM_EDIT_DONE, WPARAM(1), LPARAM(0));
+                let _ = PostMessageW(parent, WM_EDIT_DONE, WPARAM(0), LPARAM(0));
             }
         }
         _ => {}
@@ -770,7 +809,7 @@ pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
         ).map_err(|e| format!("CreateWindowExW(Edit) 失败：{e}"))?;
         let edit_orig = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subproc as isize);
         let edit_brush = CreateSolidBrush(COLORREF(0x002c2c2c));
-        let edit_font = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, DEFAULT_QUALITY.0 as u32, 0, w!("Microsoft YaHei UI"));
+        let edit_font = create_edit_font(13);
         let _ = SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
         EDIT_STATE.with(|e| *e.borrow_mut() = Some(NativeEdit {
             hwnd: edit_hwnd, orig_proc: edit_orig, brush: edit_brush,

@@ -1092,6 +1092,68 @@ impl ExplorerApp {
         if trimmed.is_empty() {
             return;
         }
+        // 侧边栏/此电脑里的内置名称都当作合法位置。
+        let builtin: Option<Location> = match trimmed.as_str() {
+            "此电脑" | "这台电脑" => Some(Location::ThisPC),
+            "网络" => Some(Location::Network),
+            "主文件夹" | "主页" => Some(Location::Home),
+            "图库" => Some(Location::Gallery),
+            "桌面" => Some(Location::Folder(self.paths.desktop.clone())),
+            "下载" | "下载内容" => Some(Location::Folder(self.paths.downloads.clone())),
+            "文档" => Some(Location::Folder(self.paths.documents.clone())),
+            "图片" => Some(Location::Folder(self.paths.pictures.clone())),
+            "音乐" => Some(Location::Folder(self.paths.music.clone())),
+            "视频" => Some(Location::Folder(self.paths.videos.clone())),
+            _ => None,
+        };
+        if let Some(loc) = builtin {
+            self.navigate(loc);
+            return;
+        }
+        // 卷标当盘符用：数据 / 数据: / 数据:\ / 数据\子路径 / "数据 (F:)" 都合法。
+        let by_label: Vec<(String, PathBuf)> = shell::list_drives()
+            .into_iter()
+            .filter_map(|e| {
+                let d = e.drive?;
+                if d.label.is_empty() { return None; }
+                Some((d.label.to_ascii_lowercase(), PathBuf::from(format!("{}:\\", d.letter))))
+            })
+            .collect();
+        let lower = trimmed.to_ascii_lowercase();
+        for (label, root) in &by_label {
+            let rest_opt = if lower == *label {
+                Some("")
+            } else if let Some(rest) = lower.strip_prefix(label) {
+                // 允许 "数据:" / "数据:\" / "数据\xxx" / "数据:xxx"，拒绝 "数据库" 这种前缀误匹配。
+                if rest.starts_with(':') || rest.starts_with('\\') || rest.starts_with('/') {
+                    Some(rest)
+                } else { None }
+            } else { None };
+            if let Some(rest) = rest_opt {
+                let tail = rest.trim_start_matches([':', '\\', '/']);
+                let path = if tail.is_empty() { root.clone() } else { root.join(tail) };
+                if path.is_dir() { self.navigate(Location::Folder(path)); return; }
+            }
+        }
+        // 驱动器名：C: / C:// / "Windows11 (C:)" 都合法，提取盘符补成根路径。
+        let drive = {
+            let t = trimmed.as_str();
+            let letter = if t.len() == 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic() {
+                Some(t.as_bytes()[0] as char)
+            } else if t.len() == 3 && t.as_bytes()[1] == b':' && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/') && t.as_bytes()[0].is_ascii_alphabetic() {
+                Some(t.as_bytes()[0] as char)
+            } else if let (Some(l), Some(r)) = (t.rfind('('), t.rfind(')')) {
+                let inner = &t[l + 1..r];
+                if inner.len() == 2 && inner.as_bytes()[1] == b':' && inner.as_bytes()[0].is_ascii_alphabetic() {
+                    Some(inner.as_bytes()[0] as char)
+                } else { None }
+            } else { None };
+            letter.map(|c| PathBuf::from(format!("{c}:\\")))
+        };
+        if let Some(path) = drive {
+            self.navigate(Location::Folder(path));
+            return;
+        }
         let path = PathBuf::from(&trimmed);
         if path.is_dir() {
             self.navigate(Location::Folder(path));
