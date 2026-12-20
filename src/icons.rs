@@ -17,9 +17,20 @@ use crate::shell;
 
 const ICON_WORKERS: usize = 4;
 
+/// 图标纹理缓存上限。普通文件/文件夹按扩展名共享少量纹理，但 exe/lnk/ico
+/// 等使用内嵌图标的文件每个都对应独立纹理；无限缓存会让纹理随浏览目录数
+/// 持续增长，因此超过上限后按最近最少使用（LRU）淘汰并释放纹理。
+const ICON_CACHE_LIMIT: usize = 384;
+
+struct CachedIcon {
+    texture: TextureHandle,
+    last_used: u64,
+}
+
 pub struct IconManager {
-    cache: HashMap<IconKey, TextureHandle>,
+    cache: HashMap<IconKey, CachedIcon>,
     pending: HashSet<IconKey>,
+    tick: u64,
     tx: Sender<IconKey>,
     rx: Receiver<(IconKey, ColorImage)>,
 }
@@ -56,6 +67,7 @@ impl IconManager {
         Self {
             cache: HashMap::new(),
             pending: HashSet::new(),
+            tick: 0,
             tx: job_tx,
             rx: done_rx,
         }
@@ -68,15 +80,40 @@ impl IconManager {
             key.hash(&mut hasher);
             let name = format!("icon-{:x}", hasher.finish());
             let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
-            self.cache.insert(key.clone(), texture);
+            self.tick = self.tick.wrapping_add(1);
+            self.cache.insert(
+                key.clone(),
+                CachedIcon {
+                    texture,
+                    last_used: self.tick,
+                },
+            );
             self.pending.remove(&key);
+        }
+        self.evict_overflow();
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.cache.len() > ICON_CACHE_LIMIT {
+            let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, icon)| icon.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            // 从缓存移除后 TextureHandle 被丢弃，egui 会在下一帧释放对应纹理。
+            self.cache.remove(&oldest);
         }
     }
 
     /// 命中缓存时返回图标纹理，否则调度后台提取。
     pub fn texture(&mut self, key: &IconKey) -> Option<TextureId> {
-        if let Some(texture) = self.cache.get(key) {
-            return Some(texture.id());
+        if let Some(icon) = self.cache.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            icon.last_used = self.tick;
+            return Some(icon.texture.id());
         }
         if self.pending.insert(key.clone()) {
             let _ = self.tx.send(key.clone());
