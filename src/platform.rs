@@ -7,13 +7,11 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, HINSTANCE, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect,
-    MonitorFromWindow, ScreenToClient, UpdateWindow, HDC, MONITORINFO, PAINTSTRUCT,
-    MONITOR_DEFAULTTONEAREST,
+    BeginPaint, CreateSolidBrush, EndPaint, FillRect, InvalidateRect, ScreenToClient, UpdateWindow,
+    HDC, PAINTSTRUCT,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -118,84 +116,57 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         // 交给 DefWindowProcW 保存窗口标题/样式（直接返回 1 会让窗口标题为空）。
         WM_NCCREATE => { return DefWindowProcW(hwnd, msg, wparam, lparam); }
-        // 无边框窗口：拦截所有非客户区激活/绘制消息，禁止系统在激活状态切换、
-        // 主题刷新时重画默认标题栏与高亮边框（表现为界面四周偶发白框）。
-        WM_NCACTIVATE => { return LRESULT(1); }
-        WM_NCPAINT => { return LRESULT(0); }
-        0x00AE | 0x00AF => { return LRESULT(0); }
-        WM_ACTIVATE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
+        // 使用原生 Win32 标题栏/边框，最大化、贴靠、缩放与标题栏绘制全部交给系统。
+        // 仅在系统主题或合成器变化后重新声明深色标题栏，保持标题栏为深色。
+        WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
             apply_dwm_frame(hwnd);
         }
-        // 无边框窗口：客户区默认覆盖整个窗口。若 wParam=0 时交回 DefWindowProcW，
-        // Windows 会按默认厚边框布局缩进客户区，界面上就会周期性冒出一圈白色窗口边框。
-        // 最大化时窗口矩形会被系统向外扩出边框厚度，需要把客户区收回到工作区内，
-        // 避免标题栏与窗口按钮被屏幕边缘裁掉。
-        WM_NCCALCSIZE => {
-            if wparam.0 != 0 {
-                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-                if !params.is_null() && IsZoomed(hwnd).as_bool() {
-                    let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
-                    let fx = GetSystemMetrics(SM_CXFRAME) + pad;
-                    let fy = GetSystemMetrics(SM_CYFRAME) + pad;
-                    let r = &mut (*params).rgrc[0];
-                    r.left += fx;
-                    r.top += fy;
-                    r.right -= fx;
-                    r.bottom -= fy;
+        WM_NCHITTEST => {
+            // 先让系统判断边框/原生标题栏；客户区内只有标签栏右侧的空白区域
+            // 伪装成标题栏（HTCAPTION），这样拖动、双击最大化/还原、拖到屏幕
+            // 顶部贴靠最大化、从最大化拖出还原都走 Windows 原生逻辑。
+            let def = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if def.0 as u32 == HTCLIENT as u32 {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = windows::Win32::Foundation::POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let (scale, tabs_end) = PLATFORM.with(|cell| {
+                    let guard = cell.borrow();
+                    match guard.as_ref() {
+                        Some(p) => {
+                            let count = p.app.tabs.len().min(6) as f32;
+                            // 与 ui::draw_titlebar 中的标签与 + 按钮占位保持一致
+                            let end = (4.0 + count * 224.0 + 10.0 + 30.0 + 6.0) * p.scale;
+                            (p.scale, end)
+                        }
+                        None => (1.0, 0.0),
+                    }
+                });
+                let bar_h = theme::TAB_BAR_H * scale;
+                let x = pt.x as f32;
+                let y = pt.y as f32;
+                if y >= 0.0 && y < bar_h && (x > tabs_end || x < 4.0 * scale) {
+                    return LRESULT(HTCAPTION as isize);
                 }
             }
-            return LRESULT(0);
-        }
-        WM_NCHITTEST => {
-            let maximized = PLATFORM.with(|p| p.borrow().as_ref().map(|_| IsZoomed(hwnd).as_bool()).unwrap_or(false));
-            if !maximized {
-                let mut wr = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut wr);
-                let mut pt = windows::Win32::Foundation::POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let scale = PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0));
-                let b = (6.0 * scale).round() as i32;
-                let left = pt.x < wr.left + b;
-                let right = pt.x >= wr.right - b;
-                let top = pt.y < wr.top + b;
-                let bottom = pt.y >= wr.bottom - b;
-                let hit = match (left, right, top, bottom) {
-                    (true, _, true, _) => HTTOPLEFT,
-                    (_, true, true, _) => HTTOPRIGHT,
-                    (true, _, _, true) => HTBOTTOMLEFT,
-                    (_, true, _, true) => HTBOTTOMRIGHT,
-                    (true, _, _, _) => HTLEFT,
-                    (_, true, _, _) => HTRIGHT,
-                    (_, _, true, _) => HTTOP,
-                    (_, _, _, true) => HTBOTTOM,
-                    _ => HTCLIENT,
-                };
-                if hit != HTCLIENT { return LRESULT(hit as isize); }
-            }
-            return LRESULT(HTCLIENT as isize);
+            return def;
         }
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
                 let scale = PLATFORM.with(|p| p.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0));
-                (*mmi).ptMinTrackSize.x = (900.0 * scale) as i32;
-                (*mmi).ptMinTrackSize.y = (560.0 * scale) as i32;
-                // WS_POPUP 窗口默认最大化会铺满整个显示器（盖住任务栏）；
-                // 这里按显示器工作区 + 边框厚度设置最大化位置与尺寸，
-                // 配合 WM_NCCALCSIZE 的边框内缩，使最大化客户区正好贴合工作区。
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
-                    let fx = GetSystemMetrics(SM_CXFRAME) + pad;
-                    let fy = GetSystemMetrics(SM_CYFRAME) + pad;
-                    let work = info.rcWork;
-                    (*mmi).ptMaxPosition.x = work.left - fx;
-                    (*mmi).ptMaxPosition.y = work.top - fy;
-                    (*mmi).ptMaxSize.x = (work.right - work.left) + fx * 2;
-                    (*mmi).ptMaxSize.y = (work.bottom - work.top) + fy * 2;
-                }
+                // 按客户区最小尺寸套上原生边框后的窗口尺寸限制最小拖动大小。
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (900.0 * scale) as i32,
+                    bottom: (520.0 * scale) as i32,
+                };
+                let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+                let _ = AdjustWindowRectEx(&mut rc, style, false, WINDOW_EX_STYLE(0));
+                (*mmi).ptMinTrackSize.x = rc.right - rc.left;
+                (*mmi).ptMinTrackSize.y = rc.bottom - rc.top;
                 return LRESULT(0);
             }
         }
@@ -481,6 +452,7 @@ fn load_app_icons(hinstance: HINSTANCE) -> (HICON, HICON) {
 /// 调整尺寸或重建合成时重画非客户区，也会沿用深色而不是冒出白色边框。
 fn apply_dwm_frame(hwnd: HWND) {
     unsafe {
+        // 原生窗口只保留深色标题栏；边框、圆角、阴影都由系统按原生方式绘制。
         let dark = BOOL::from(true);
         let r1 = DwmSetWindowAttribute(
             hwnd,
@@ -488,19 +460,20 @@ fn apply_dwm_frame(hwnd: HWND) {
             &dark as *const _ as *const core::ffi::c_void,
             core::mem::size_of::<BOOL>() as u32,
         );
-        let corner = DWMWCP_DONOTROUND;
+        // 原生标题栏背景与标签栏同色（#0d0d0d），让标题栏和标签栏连成一个整体。
+        let caption = COLORREF(0x000d_0d0d);
         let r2 = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            core::mem::size_of_val(&corner) as u32,
+            DWMWA_CAPTION_COLOR,
+            &caption as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<COLORREF>() as u32,
         );
-        let border = DWMWA_COLOR_NONE;
+        let text = COLORREF(0x00f2_f2f2);
         let r3 = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_BORDER_COLOR,
-            &border as *const _ as *const core::ffi::c_void,
-            core::mem::size_of_val(&border) as u32,
+            DWMWA_TEXT_COLOR,
+            &text as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<COLORREF>() as u32,
         );
         if std::env::var_os("RFE_DWM_LOG").is_some() {
             use std::io::Write;
@@ -509,7 +482,7 @@ fn apply_dwm_frame(hwnd: HWND) {
                 .append(true)
                 .open(std::env::temp_dir().join("rfe-dwm.log"))
             {
-                let _ = writeln!(f, "apply: dark={r1:?} corner={r2:?} border={r3:?}");
+                let _ = writeln!(f, "apply dark={r1:?} caption={r2:?} text={r3:?}");
             }
         }
     }
@@ -539,7 +512,8 @@ pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
         };
         let atom = RegisterClassExW(&wc);
         if atom == 0 { return Err("RegisterClassExW 失败".into()); }
-        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        // 原生可缩放窗口：系统标题栏（深色）、边框、最大化/最小化/关闭按钮。
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         // 先用 96 DPI 估算，创建后再按窗口 DPI 缩放
@@ -549,8 +523,13 @@ pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
             windows_sys::Win32::Graphics::Gdi::ReleaseDC(std::ptr::null_mut(), dc);
             if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
         };
-        let w = (cli.width * sys_scale) as i32;
-        let h = (cli.height * sys_scale) as i32;
+        // 指定客户区大小，再把原生标题栏与边框计入窗口外框尺寸，保证首屏布局尺寸精确。
+        let client_w = (cli.width * sys_scale) as i32;
+        let client_h = (cli.height * sys_scale) as i32;
+        let mut frame = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
+        let _ = AdjustWindowRectEx(&mut frame, style, false, WINDOW_EX_STYLE(0));
+        let w = frame.right - frame.left;
+        let h = frame.bottom - frame.top;
         let x = ((screen_w - w) / 2).max(0);
         let y = ((screen_h - h) / 2).max(0);
         let hwnd = CreateWindowExW(
@@ -564,7 +543,14 @@ pub fn run(cli: crate::app::CliOptions) -> Result<(), String> {
         ctx.attach_window(hwnd);
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { sys_scale };
-        let renderer = Renderer::new(hwnd, w as u32, h as u32, scale)?;
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let renderer = Renderer::new(
+            hwnd,
+            (client.right - client.left).max(1) as u32,
+            (client.bottom - client.top).max(1) as u32,
+            scale,
+        )?;
         let app = ExplorerApp::new(&ctx);
         PLATFORM.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(Platform {
