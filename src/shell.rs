@@ -1,0 +1,602 @@
+//! 对 Windows Shell / GDI API 的轻量安全封装。
+//!
+//! 项目中与 Win32 打交道的 `unsafe` 代码全部集中在这里（另有
+//! `everything.rs` 中的动态加载器）。其余模块只接触 Rust 类型。
+
+use std::cmp::Ordering;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eframe::egui::ColorImage;
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{FILETIME, HWND, SYSTEMTIME};
+use windows_sys::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+};
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, SHFileOperationW, SHGetFileInfoW, SHGetKnownFolderIDList,
+    SHGetKnownFolderPath, SHGetStockIconInfo, SHFILEINFOW, SHFILEOPSTRUCTW, SHSTOCKICONINFO,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_LARGEICON,
+    SIID_DRIVEFIXED, StrCmpLogicalW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL,
+};
+
+use crate::model::{DriveInfo, Entry, EntryKind, IconKey, KnownIcon};
+
+const DRIVE_REMOTE: u32 = 4;
+
+// ---------------------------------------------------------------------------
+// 小型辅助函数
+// ---------------------------------------------------------------------------
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn from_wide_buf(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 已知文件夹与自然排序
+// ---------------------------------------------------------------------------
+
+pub fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw);
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        let path = ptr_to_string(raw);
+        CoTaskMemFree(raw as *const c_void);
+        if path.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path))
+        }
+    }
+}
+
+/// 与资源管理器一致的自然排序（不区分大小写）。
+pub fn compare_logical(a: &str, b: &str) -> Ordering {
+    let wa = wide(a);
+    let wb = wide(b);
+    let r = unsafe { StrCmpLogicalW(wa.as_ptr(), wb.as_ptr()) };
+    r.cmp(&0)
+}
+
+// ---------------------------------------------------------------------------
+// HICON 转 ColorImage
+// ---------------------------------------------------------------------------
+
+/// 将 HICON 转换为 RGBA 图像并销毁图标句柄。
+///
+/// 通过 `GetDIBits` 读取图标的彩色位图，并对没有 Alpha 通道的旧图标
+/// 使用 AND 掩码计算透明度。
+unsafe fn hicon_to_image(hicon: *mut c_void) -> Option<ColorImage> {
+    if hicon.is_null() {
+        return None;
+    }
+    let result = (|| {
+        let mut info: ICONINFO = zeroed();
+        if GetIconInfo(hicon, &mut info) == 0 {
+            return None;
+        }
+        let cleanup = |info: &ICONINFO| {
+            if !info.hbmColor.is_null() {
+                DeleteObject(info.hbmColor as _);
+            }
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask as _);
+            }
+        };
+        if info.hbmColor.is_null() {
+            cleanup(&info);
+            return None;
+        }
+        let mut bmp: BITMAP = zeroed();
+        if GetObjectW(
+            info.hbmColor as _,
+            size_of::<BITMAP>() as i32,
+            &mut bmp as *mut _ as *mut c_void,
+        ) == 0
+        {
+            cleanup(&info);
+            return None;
+        }
+        let w = bmp.bmWidth.max(0) as usize;
+        let h = bmp.bmHeight.max(0) as usize;
+        if w == 0 || h == 0 || w > 512 || h > 512 {
+            cleanup(&info);
+            return None;
+        }
+
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            cleanup(&info);
+            return None;
+        }
+
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..zeroed()
+        };
+        let mut pixels = vec![0u8; w * h * 4];
+        let lines = GetDIBits(
+            hdc,
+            info.hbmColor as _,
+            0,
+            h as u32,
+            pixels.as_mut_ptr() as *mut c_void,
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+
+        if lines == 0 {
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            cleanup(&info);
+            return None;
+        }
+
+        // BGRA 转 RGBA，同时检查图标是否带有 Alpha 通道。
+        let has_alpha = pixels.chunks_exact(4).any(|p| p[3] != 0);
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        if !has_alpha && !info.hbmMask.is_null() {
+            let mut bi_mask: BITMAPINFO = zeroed();
+            bi_mask.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let mut mask = vec![0u8; w * h * 4];
+            let ok = GetDIBits(
+                hdc,
+                info.hbmMask as _,
+                0,
+                h as u32,
+                mask.as_mut_ptr() as *mut c_void,
+                &mut bi_mask,
+                DIB_RGB_COLORS,
+            );
+            if ok != 0 {
+                for i in 0..w * h {
+                    let transparent = mask[i * 4] != 0 || mask[i * 4 + 1] != 0 || mask[i * 4 + 2] != 0;
+                    pixels[i * 4 + 3] = if transparent { 0 } else { 255 };
+                }
+            } else {
+                for px in pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        } else if !has_alpha {
+            for px in pixels.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        cleanup(&info);
+        Some(ColorImage::from_rgba_unmultiplied([w, h], &pixels))
+    })();
+    DestroyIcon(hicon);
+    result
+}
+
+/// 加载真实文件系统路径的系统图标（32×32 大图标）。
+pub fn icon_for_path(path: &Path) -> Option<ColorImage> {
+    let w = wide(&path.to_string_lossy());
+    unsafe {
+        let mut sfi: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(
+            w.as_ptr(),
+            0,
+            &mut sfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        hicon_to_image(sfi.hIcon)
+    }
+}
+
+/// 通过 PIDL 加载已知文件夹（如“此电脑”“网络”）的系统图标。
+fn icon_for_known_folder(id: &GUID) -> Option<ColorImage> {
+    unsafe {
+        let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
+        let hr = SHGetKnownFolderIDList(id, 0, std::ptr::null_mut(), &mut pidl);
+        if hr < 0 || pidl.is_null() {
+            return None;
+        }
+        let mut sfi: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(
+            pidl as *const u16,
+            0,
+            &mut sfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        CoTaskMemFree(pidl as *const c_void);
+        if ok == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        hicon_to_image(sfi.hIcon)
+    }
+}
+
+/// 仅按扩展名查询图标，不访问文件系统。
+pub fn icon_for_file_type(ext: &str, is_dir: bool) -> Option<ColorImage> {
+    let dummy = if is_dir {
+        "folder".to_owned()
+    } else if ext.is_empty() {
+        "file".to_owned()
+    } else {
+        format!("file.{ext}")
+    };
+    let w = wide(&dummy);
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    unsafe {
+        let mut sfi: SHFILEINFOW = zeroed();
+        let ok = SHGetFileInfoW(
+            w.as_ptr(),
+            attrs,
+            &mut sfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+        hicon_to_image(sfi.hIcon)
+    }
+}
+
+fn icon_stock_drive() -> Option<ColorImage> {
+    unsafe {
+        let mut info: SHSTOCKICONINFO = zeroed();
+        info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
+        let hr = SHGetStockIconInfo(SIID_DRIVEFIXED, SHGSI_ICON | SHGSI_LARGEICON, &mut info);
+        if hr < 0 || info.hIcon.is_null() {
+            return None;
+        }
+        hicon_to_image(info.hIcon)
+    }
+}
+
+/// 将任意 `IconKey` 解析为 32×32 RGBA 图像，在图标工作线程中执行。
+pub fn load_icon(key: &IconKey) -> ColorImage {
+    let image = match key {
+        IconKey::Path(path) => icon_for_path(path),
+        IconKey::FileType { ext, is_dir } => icon_for_file_type(ext, *is_dir),
+        IconKey::Known(KnownIcon::ThisPc) => {
+            icon_for_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ComputerFolder)
+        }
+        IconKey::Known(KnownIcon::Network) => {
+            icon_for_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_NetworkFolder)
+        }
+        IconKey::DriveGeneric => icon_stock_drive().or_else(|| icon_for_path(Path::new("C:\\"))),
+    };
+    image.unwrap_or_else(fallback_icon)
+}
+
+/// 系统无法返回图标时使用的 32×32 占位图。
+fn fallback_icon() -> ColorImage {
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 8..24 {
+        for x in 6..26 {
+            let i = (y * 32 + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[0xd0, 0xd0, 0xd0, 255]);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([32, 32], &rgba)
+}
+
+/// 在工作线程初始化 COM（线程常驻，无需反初始化）。
+pub fn init_worker_com() {
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 驱动器
+// ---------------------------------------------------------------------------
+
+fn reg_string(subkey: &str, value: &str) -> Option<String> {
+    let sub = wide(subkey);
+    let val = wide(value);
+    unsafe {
+        let mut size: u32 = 0;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if status != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize / 2) + 1];
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        );
+        if status != 0 {
+            return None;
+        }
+        let s = from_wide_buf(&buf);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Windows 会把映射网络驱动器的卷标缓存在 MountPoints2 中，
+/// 因此即使共享已断开也能显示“OECT-SSD (Z:)”。
+fn cached_network_label(letter: char) -> Option<String> {
+    let remote = reg_string(&format!("Network\\{letter}"), "RemotePath")?;
+    let key = format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MountPoints2\\{}",
+        remote.replace('\\', "#")
+    );
+    reg_string(&key, "_LabelFromReg")
+}
+
+fn drive_entry(letter: char) -> Option<Entry> {
+    let root = format!("{}:\\", letter);
+    let root_w = wide(&root);
+    let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+    // 已断开的映射网络驱动器会被 GetDriveTypeW 识别为 DRIVE_NO_ROOT_DIR，
+    // 但 HKCU\Network 下仍有映射记录，需要一并显示为“网络位置”。
+    let mapped_remote = reg_string(&format!("Network\\{letter}"), "RemotePath").is_some();
+    // 0 = 未知，1 = 无根目录；2..=6 为可用驱动器类型。
+    let usable_type = (2..=6).contains(&dtype);
+    if !usable_type && !mapped_remote {
+        return None;
+    }
+    let is_network = dtype == DRIVE_REMOTE || (mapped_remote && !usable_type);
+
+    let mut free_to_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let available = usable_type
+        && unsafe {
+            GetDiskFreeSpaceExW(
+                root_w.as_ptr(),
+                &mut free_to_caller,
+                &mut total,
+                &mut total_free,
+            ) != 0
+        };
+
+    let mut label = String::new();
+    let mut filesystem = String::new();
+    if available {
+        let mut label_buf = [0u16; 261];
+        let mut fs_buf = [0u16; 32];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if ok != 0 {
+            label = from_wide_buf(&label_buf);
+            filesystem = from_wide_buf(&fs_buf);
+        }
+    }
+    if label.is_empty() && is_network {
+        if let Some(cached) = cached_network_label(letter) {
+            label = cached;
+        }
+    }
+    // 条目路径保留驱动器根目录的反斜杠，Win32 API 与显示逻辑
+    // 均兼容带反斜杠的形式。
+    let path = PathBuf::from(format!("{letter}:\\"));
+    let info = DriveInfo {
+        letter,
+        label,
+        filesystem,
+        total,
+        free: free_to_caller,
+        available,
+        is_network,
+    };
+    Some(Entry {
+        name: info.display_name(),
+        path,
+        kind: EntryKind::Drive,
+        drive: Some(info),
+        size: total,
+        modified: None,
+        is_hidden: false,
+        extension: String::new(),
+    })
+}
+
+/// 枚举所有逻辑驱动器：本地磁盘在前，网络驱动器在后。
+pub fn list_drives() -> Vec<Entry> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+    let mut seen = [false; 26];
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        if let Some(entry) = drive_entry(letter) {
+            drives.push(entry);
+            seen[i as usize] = true;
+        }
+    }
+    // 某些已断开的映射网络驱动器不会出现在 GetLogicalDrives 中，补充枚举 HKCU\Network。
+    for i in 0..26u32 {
+        if seen[i as usize] {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        if reg_string(&format!("Network\\{letter}"), "RemotePath").is_some() {
+            if let Some(entry) = drive_entry(letter) {
+                drives.push(entry);
+            }
+        }
+    }
+    drives.sort_by(|a, b| {
+        let da = a.drive.as_ref();
+        let db = b.drive.as_ref();
+        let net_a = da.map(|d| d.is_network).unwrap_or(false);
+        let net_b = db.map(|d| d.is_network).unwrap_or(false);
+        net_a.cmp(&net_b).then_with(|| {
+            da.map(|d| d.letter)
+                .cmp(&db.map(|d| d.letter))
+        })
+    });
+    drives
+}
+
+// ---------------------------------------------------------------------------
+// Shell 操作
+// ---------------------------------------------------------------------------
+
+/// 使用默认程序打开文件，或在资源管理器中打开文件夹。
+pub fn open_with_shell(path: &Path) -> Result<(), String> {
+    let verb = wide("open");
+    let file = wide(&path.to_string_lossy());
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("无法打开“{}”", path.display()))
+    }
+}
+
+/// 将文件/文件夹移动到回收站（可撤销），同步执行。
+pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    // SHFileOperation 要求路径列表以双 NUL 结尾。
+    let mut list: Vec<u16> = Vec::new();
+    for path in paths {
+        list.extend(path.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0);
+    let flags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+    let mut op: SHFILEOPSTRUCTW = unsafe { zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = list.as_ptr();
+    op.fFlags = flags;
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && op.fAnyOperationsAborted == 0 {
+        Ok(())
+    } else {
+        Err(format!("删除失败（错误码 {code}）"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 时间格式化
+// ---------------------------------------------------------------------------
+
+/// 将 `SystemTime` 转为本地时间并格式化为 `YYYY/MM/DD HH:MM`。
+pub fn format_system_time(time: SystemTime) -> String {
+    let Ok(dur) = time.duration_since(UNIX_EPOCH) else {
+        return String::new();
+    };
+    // 1601-01-01 到 1970-01-01 之间的 100 纳秒间隔数。
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    let ticks = dur.as_secs().saturating_mul(10_000_000) + (dur.subsec_nanos() as u64) / 100;
+    let ft = FILETIME {
+        dwLowDateTime: (ticks.wrapping_add(EPOCH_DIFF) & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: ((ticks.wrapping_add(EPOCH_DIFF)) >> 32) as u32,
+    };
+    unsafe {
+        let mut utc: SYSTEMTIME = zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return String::new();
+        }
+        let mut local: SYSTEMTIME = zeroed();
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return String::new();
+        }
+        format!(
+            "{:04}/{:02}/{:02} {:02}:{:02}",
+            local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+        )
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_hwnd_type(_: HWND) {}
